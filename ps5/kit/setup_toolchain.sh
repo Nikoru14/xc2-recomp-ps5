@@ -27,7 +27,9 @@ echo "==> packages"
 $sudo apt-get update -q
 $sudo apt-get install -y -q git wget xz-utils unzip zip make cmake ninja-build pkg-config python3 python3-venv flex \
     bison rsync clang lld llvm glslang-tools llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
-    libllvmspirvlib-18-dev llvm-spirv-18 libpolly-18-dev
+    libllvmspirvlib-18-dev llvm-spirv-18 libpolly-18-dev spirv-tools
+# mesa_clc wants SPIRV-Tools' pkg-config file: in spirv-tools on Ubuntu 24.04, split into a -dev package on newer ones
+pkg-config --exists SPIRV-Tools || $sudo apt-get install -y -q libspirv-tools-dev
 # Mesa's build wants a newer meson than Ubuntu's, and its Python modules: in a venv of the toolchain's own
 python3 -m venv "$T/venv"
 "$T/venv/bin/pip" install -q 'meson>=1.4' mako pyyaml packaging ply

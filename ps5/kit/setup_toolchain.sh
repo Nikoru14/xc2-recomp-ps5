@@ -28,30 +28,24 @@ $sudo apt-get update -q
 $sudo apt-get install -y -q git wget xz-utils unzip zip make cmake ninja-build pkg-config python3 python3-venv flex \
     bison rsync clang lld llvm glslang-tools llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
     libllvmspirvlib-18-dev llvm-spirv-18 libpolly-18-dev spirv-tools
-# mesa_clc wants SPIRV-Tools by its pkg-config name. Ubuntu 24.04's spirv-tools has SPIRV-Tools.pc; 26.04's does not
-# (no -dev package either): a .pc of our own, in the toolchain folder, names the library and headers it installs
-mkdir -p "$T/pkgconfig"
-export PKG_CONFIG_PATH=$T/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+# mesa_clc wants SPIRV-Tools by its pkg-config name. Ubuntu 24.04's spirv-tools has it; 26.04's installs the tools
+# without the library and headers, and has no -dev package. Then SPIRV-Tools is built here, at a pinned release, into
+# the toolchain folder (a few minutes, once).
+SPIRV_TAG=vulkan-sdk-1.4.309.0
+export PKG_CONFIG_PATH=$T/spirv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
 if ! pkg-config --exists SPIRV-Tools; then
-    libdir=/usr/lib/x86_64-linux-gnu
-    if pkg-config --exists SPIRV-Tools-shared; then
-        printf 'Name: SPIRV-Tools\nDescription: SPIRV-Tools (alias)\nVersion: %s\nRequires: SPIRV-Tools-shared\n' \
-            "$(pkg-config --modversion SPIRV-Tools-shared)" > "$T/pkgconfig/SPIRV-Tools.pc"
-    else
-        lib=$(cd "$libdir" && ls libSPIRV-Tools.so libSPIRV-Tools-shared.so libSPIRV-Tools.a libSPIRV-Tools.so.* \
-              libSPIRV-Tools-shared.so.* 2>/dev/null | head -1 || true)
-        [[ -n $lib && -f /usr/include/spirv-tools/libspirv.h ]] ||
-            { echo "setup_toolchain.sh: SPIRV-Tools' library or headers not found (dpkg -L spirv-tools)" >&2; exit 1; }
-        case $lib in
-        *.so) flag=-l$(basename "$lib" .so | sed 's/^lib//') ;;
-        *.a) flag=-lSPIRV-Tools ;;
-        *) flag=$libdir/$lib ;;   # only a versioned file: link it by path
-        esac
-        printf 'Name: SPIRV-Tools\nDescription: SPIRV-Tools (local)\nVersion: %s\nCflags: -I/usr/include\nLibs: -L%s %s\n' \
-            "$(dpkg-query -W -f='${Version}' spirv-tools | cut -d- -f1 | sed 's/[^0-9.].*//')" "$libdir" "$flag" \
-            > "$T/pkgconfig/SPIRV-Tools.pc"
-    fi
-    echo "SPIRV-Tools: $(cat "$T/pkgconfig/SPIRV-Tools.pc" | tr '\n' ' ')"
+    echo "==> SPIRV-Tools $SPIRV_TAG (the system has no library for it)"
+    for repo in SPIRV-Headers SPIRV-Tools; do
+        [[ -d $T/src/$repo/.git ]] ||
+            git clone -q --depth 1 --branch "$SPIRV_TAG" "https://github.com/KhronosGroup/$repo" "$T/src/$repo"
+    done
+    cmake -S "$T/src/SPIRV-Tools" -B "$T/src/SPIRV-Tools-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$T/spirv" -DSPIRV-Headers_SOURCE_DIR="$T/src/SPIRV-Headers" -DSPIRV_SKIP_TESTS=ON \
+        -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON > "$T/spirv-build.log" 2>&1 &&
+        cmake --build "$T/src/SPIRV-Tools-build" >> "$T/spirv-build.log" 2>&1 &&
+        cmake --install "$T/src/SPIRV-Tools-build" >> "$T/spirv-build.log" 2>&1 ||
+        { tail -30 "$T/spirv-build.log" >&2; echo "setup_toolchain.sh: building SPIRV-Tools failed; log: $T/spirv-build.log" >&2; exit 1; }
+    pkg-config --exists SPIRV-Tools || { echo "setup_toolchain.sh: SPIRV-Tools built but not found by pkg-config" >&2; exit 1; }
 fi
 # Mesa's build wants a newer meson than Ubuntu's, and its Python modules: in a venv of the toolchain's own
 python3 -m venv "$T/venv"

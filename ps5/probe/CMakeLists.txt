@@ -37,12 +37,21 @@ set(CMAKE_CXX_COMPILER_LAUNCHER sh "${XC2_PS5_DIR}/tools/cc-init-array.sh")
 set(CMAKE_CXX_LINK_EXECUTABLE
     "bash ${XC2_PS5_DIR}/tools/link-title.sh <TARGET> ${CMAKE_BINARY_DIR}/link ${XC2_PS5_VULKAN_DIR} ${PS5_PAYLOAD_SDK} <OBJECTS> <LINK_LIBRARIES>")
 
+# device: what the console offers (xc2_probe.c); platform: runtime/platform/ps5*.c through platform.h.
+set(XC2_PS5_PROBE "device" CACHE STRING "Which probe: device or platform")
+if(XC2_PS5_PROBE STREQUAL "platform")
+    set(runtime_platform "${XC2_PS5_DIR}/../runtime/platform")
+    set(probe_sources platform_probe.c "${runtime_platform}/ps5.c" "${runtime_platform}/ps5_mem.c"
+        "${runtime_platform}/common.c" "${runtime_platform}/eh_frame.c")
+else()
+    set(probe_sources xc2_probe.c)
+endif()
 add_executable(xc2_probe
-    xc2_probe.c
+    ${probe_sources}
     "${XC2_PS5_DIR}/native/app_crt.cpp"
     "${XC2_PS5_DIR}/platform/shims.c"
     "${XC2_PS5_DIR}/platform/libc_extras.c")
-set_target_properties(xc2_probe PROPERTIES LINKER_LANGUAGE CXX C_STANDARD 11)
+set_target_properties(xc2_probe PROPERTIES LINKER_LANGUAGE CXX C_STANDARD 11 C_EXTENSIONS ON)
 target_include_directories(xc2_probe PRIVATE "${XC2_PS5_VULKAN_DIR}/.deps/native/radv-release/include")
 target_compile_definitions(xc2_probe PRIVATE "XC2_PS5_BUILD_LABEL=\"${XC2_PS5_BUILD_LABEL}\"")
 target_compile_options(xc2_probe PRIVATE -O2 -fno-omit-frame-pointer -Wall -Wno-unused-result)

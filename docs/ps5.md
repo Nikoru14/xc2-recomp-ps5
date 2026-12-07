@@ -172,9 +172,14 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
 ## Plan
 
 1. ~~Probe title `XC2PS5-probe-1`~~ (done, results above).
-2. `runtime/platform/ps5.c` (and `ps5_mem.c`), starting from `linux.c` plus mkw-pit-stop's PS5 files where they fit:
-   guest memory in direct memory with zeroing on commit, the stack and heap block and alias region placed away from
-   RADV's window, the write watch by protection, `plat_intr_*` by signals as on Linux.
+2. `runtime/platform/ps5.c` and `ps5_mem.c` (written; `ps5.h` is what the title glue calls). Guest memory is direct
+   memory backed per 64 KiB unit and cleared when backed or decommitted; native protection per 16 KiB page is the most
+   permissive of its four guest pages; reservations below `PS5_GUEST_SEARCH_FLOOR` (`0x5000000000`) are refused, so
+   mem_init's search puts the stack and heap block and the alias region above RADV's busy range; the write watch is by
+   protection (untracked pages count as written until a reset arms them; `plat_file_pread` disarms its buffer first);
+   `plat_intr_*` by SIGUSR1 as on Linux; locks on `_umtx_op`; the clock is the TSC; no child processes, restart,
+   library loading or file mapping; `plat_fs_link` fails (no `link()` for a title), and fs_host.c copies instead.
+   `XC2PS5-probe-2` (`-DXC2_PS5_PROBE=platform`) runs them on the console.
 3. `tools/build_game.py --target ps5`, third-party libraries for PS5, the kit.
 4. First boot.
 
@@ -182,8 +187,10 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
 
 - [x] Can the title reserve `0x7000000000`+ and the kernel and host-function windows? Yes, before RADV starts.
 - [x] Swapchain `supportedUsageFlags` on `VK_KHR_display`: `0x9f`, `TRANSFER_SRC` included.
-- [ ] Place the stack and heap block and the alias region on the PS5 away from RADV's 32-bit window and the kernel's
-      default mapping area (proposal: search from `0x5000000000`).
-- [ ] Zero guest memory on commit (direct memory comes back with old contents).
+- [ ] Place the stack and heap block and the alias region away from RADV's 32-bit window (ps5_mem.c; probe-2 checks).
+- [ ] Zero guest memory on commit (ps5_mem.c; probe-2 checks).
+- [ ] Thread stacks: 16 MiB each from flexible memory (419 MiB free)? probe-2 measures 48 threads.
+- [ ] The runtime calls Vulkan functions directly: a dispatch shim over RADV's `vk_icdGetInstanceProcAddr` for the
+      PS5 build.
 - [ ] How many page-table units does XC2's guest use at peak?
 - [ ] Measure asynchronous preemption under load in the real runtime.

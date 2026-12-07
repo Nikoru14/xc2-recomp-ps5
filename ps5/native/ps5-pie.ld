@@ -20,6 +20,9 @@ PHDRS {
 
 SECTIONS {
     .text 0 : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        /* XC2: where the image starts and ends, for the crash report and
+         * the unwind table (runtime/platform/ps5_mem.c plat_exe_base). */
+        PROVIDE_HIDDEN(__xc2_image_start = .);
         QUAD(0xcccccccccccccccc)
         QUAD(0xcccccccccccccccc)
         *(.text .text.*)
@@ -90,4 +93,5 @@ SECTIONS {
         *(.bss .bss.*)
         *(COMMON)
     } : data
+    PROVIDE_HIDDEN(__xc2_image_end = .);
 }

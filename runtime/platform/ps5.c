@@ -1,0 +1,1127 @@
+// PS5 implementation of platform.h (memory, write watch and crashes are in ps5_mem.c). The console's kernel is FreeBSD's:
+// pthreads, signals with FreeBSD's machine context, _umtx_op in place of Linux's futex, POSIX files. What a title
+// cannot do: start processes (no child processes, no restart), load libraries (RADV is linked in), use /proc. The
+// clock is the TSC: a clock_gettime per call cost the PS2 ports ~15 ms a frame.
+//
+// Measured on the console (XC2PS5-probe-1, firmware 13.59): a signal reaches a thread spinning in user code in ~13 us
+// and its handler can redirect it, so thread interruption works as on Linux; linux.c's fiber switch works unchanged; the
+// title may use CPUs 0-12 and the affinity calls take a 16-byte set (FreeBSD's 32-byte cpuset_t gives ERANGE).
+//
+// SPDX-License-Identifier: MIT
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <pthread_np.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/umtx.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <ps5platform/kernel.h>
+
+#include "platform.h"
+#include "ps5.h"
+
+void ps5_alt_stack(void);                                // ps5_mem.c
+void ps5_mem_will_write(uint64_t addr, uint64_t n);      // ps5_mem.c
+int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
+int sceKernelUsleep(unsigned int microseconds);
+int sceSystemServiceLoadExec(const char *path, const char *const *argv);
+int sceSystemServiceParamGetInt(int id, int *value);
+int sceRandomGetRandomNumber(void *buf, size_t size);
+int pthread_getname_np(pthread_t thread, char *name, size_t len);   // libkernel exports it; the SDK headers lack it
+
+// ---- the title's folders and notifications
+
+static char data_dir[256] = "/data/XC2/";
+static char stderr_file[PLAT_PATH_MAX];
+
+void ps5_set_data_dir(const char *dir) {
+    size_t n = strlen(dir);
+    snprintf(data_dir, sizeof data_dir, "%s%s", dir, n && dir[n - 1] == '/' ? "" : "/");
+}
+
+const char *ps5_data_dir(void) { return data_dir; }
+void ps5_set_stderr_path(const char *path) { snprintf(stderr_file, sizeof stderr_file, "%s", path); }
+
+void ps5_notify(const char *utf8) {
+    struct { char reserved[45]; char message[3075]; } r;   // the layout of the payload SDK's notification samples
+    memset(&r, 0, sizeof r);
+    snprintf(r.message, sizeof r.message, "%s", utf8);
+    sceKernelSendNotificationRequest(0, &r, sizeof r, 0);
+}
+
+// ---- threads
+
+#define TITLE_CPUS 0x1fffull   // CPUs 0-12: six cores and one half of the seventh (its sibling, 13, is the system's)
+
+struct PlatThread {
+    pthread_t t;
+    PlatThreadFn fn;
+    void *arg;
+    char name[32];
+    int prio;
+    struct PlatThread *next;   // the live threads, for plat_process_affinity
+};
+
+static PlatMutex live_lock = PLAT_MUTEX_INIT;
+static PlatThread *live;
+static pthread_t main_thread;
+static uint64_t start_tsc;
+
+static void live_add(PlatThread *t) {
+    plat_mutex_lock(&live_lock);
+    t->next = live, live = t;
+    plat_mutex_unlock(&live_lock);
+}
+
+static void live_remove(PlatThread *t) {
+    plat_mutex_lock(&live_lock);
+    for (PlatThread **p = &live; *p; p = &(*p)->next)
+        if (*p == t) {
+            *p = t->next;
+            break;
+        }
+    plat_mutex_unlock(&live_lock);
+}
+
+static void *thread_main(void *p) {
+    PlatThread *t = p;
+    ps5_alt_stack();
+    if (t->name[0]) pthread_set_name_np(pthread_self(), t->name);
+    t->fn(t->arg);
+    return NULL;
+}
+
+PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) { return plat_thread_new_ex(fn, arg, name, 0); }
+
+PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    PlatThread *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->fn = fn, t->arg = arg;
+    if (name) snprintf(t->name, sizeof t->name, "%s", name);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, stack ? stack : PLAT_STACK_DEFAULT);
+    live_add(t);
+    int e = pthread_create(&t->t, &a, thread_main, t);
+    pthread_attr_destroy(&a);
+    if (e) {
+        live_remove(t);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    PlatThread *t = plat_thread_new_ex(fn, arg, name, stack);
+    if (t) plat_thread_detach(t);
+    return t != NULL;
+}
+
+void plat_thread_join(PlatThread *t) {
+    pthread_join(t->t, NULL);
+    live_remove(t);
+    free(t);
+}
+
+int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
+    struct timespec at;
+    clock_gettime(CLOCK_REALTIME, &at);   // pthread_timedjoin_np takes a CLOCK_REALTIME deadline
+    uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
+    at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
+    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
+    live_remove(t);
+    free(t);
+    return 1;
+}
+
+// The thread keeps using t->fn and t->arg, so the struct stays allocated (and listed: plat_process_affinity may set
+// the mask of a thread that ended, which the kernel refuses harmlessly).
+void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+
+// The console's affinity calls take 16 bytes: one 64-bit mask and padding.
+static uint64_t affinity_get(pthread_t th) {
+    uint64_t set[2] = {0, 0};
+    return pthread_getaffinity_np(th, sizeof set, (cpuset_t *)(void *)set) ? 0 : set[0];
+}
+
+static int affinity_set(pthread_t th, uint64_t mask) {
+    uint64_t set[2] = {mask & TITLE_CPUS, 0};
+    return set[0] && !pthread_setaffinity_np(th, sizeof set, (cpuset_t *)(void *)set);
+}
+
+uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
+    pthread_t th = t ? t->t : pthread_self();
+    uint64_t prev = affinity_get(th);
+    return prev && affinity_set(th, mask) ? prev : 0;
+}
+
+uint32_t plat_cpu_count(void) { return (uint32_t)__builtin_popcountll(TITLE_CPUS); }
+
+// CPUs 2k and 2k+1 are one core's two threads.
+int plat_cpu_cores(uint64_t *all, uint64_t *first) {
+    *all = TITLE_CPUS;
+    *first = TITLE_CPUS & 0x5555555555555555ull;
+    return __builtin_popcountll(*first);
+}
+
+int plat_process_affinity(uint64_t mask) {
+    int ok = affinity_set(main_thread, mask);
+    plat_mutex_lock(&live_lock);
+    for (PlatThread *t = live; t; t = t->next) affinity_set(t->t, mask);
+    plat_mutex_unlock(&live_lock);
+    return ok;
+}
+
+// The console answers pthread_getcpuclockid with the caller's clock for every thread (mkw-pit-stop docs/ps5/ps5.md),
+// so another thread's CPU time is not known here.
+uint64_t plat_thread_cpu_ns(uint32_t tid) {
+    (void)tid;
+    return 0;
+}
+
+PlatThreadQ *plat_thread_q_self(void) { return NULL; }
+uint64_t plat_thread_q_ns(PlatThreadQ *q) {
+    (void)q;
+    return 0;
+}
+
+// Priorities are kept but not applied: every thread runs at the title's priority (700). mkw-pit-stop measured its
+// threads at the priorities they ask for slower than at the title's (docs/ps5/ps5.md, MKW_THREAD_PRIO); measure ours
+// before turning this on.
+static __thread int my_prio;
+void plat_thread_priority(int prio) { my_prio = prio; }
+void plat_thread_set_priority(PlatThread *t, int prio) { t->prio = prio; }
+int plat_thread_priority_get(void) { return my_prio; }
+void plat_yield(void) { sched_yield(); }
+
+void plat_thread_name(char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    char b[32];
+    if (!pthread_getname_np(pthread_self(), b, sizeof b)) snprintf(out, cap, "%s", b);
+}
+
+uint32_t plat_thread_id(void) {
+    static __thread uint32_t tid;
+    if (!tid) tid = (uint32_t)pthread_getthreadid_np();
+    return tid;
+}
+
+// ---- thread interruption: linux.c's signal handshake, with FreeBSD's machine context. SIGUSR1 is the signal the
+// console probe measured.
+
+enum { INTR_IDLE, INTR_REQ, INTR_STOPPED, INTR_GO };
+#define INTR_WAIT_NS 200000u
+#define INTR_SIG SIGUSR1
+
+struct PlatIntr {
+    pthread_t pt;
+    volatile int32_t state;
+    uint64_t rip, rsp, to;
+};
+
+static __thread PlatIntr *intr_me;
+static volatile int intr_ready;
+
+static void intr_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig, (void)si;
+    PlatIntr *t = intr_me;
+    ucontext_t *u = uc;
+    if (!t) return;
+    t->rip = (uint64_t)u->uc_mcontext.mc_rip;
+    t->rsp = (uint64_t)u->uc_mcontext.mc_rsp;
+    int32_t req = INTR_REQ;
+    if (!__atomic_compare_exchange_n(&t->state, &req, INTR_STOPPED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != INTR_GO) plat_pause();
+    if (t->to) u->uc_mcontext.mc_rip = (register_t)t->to;
+    __atomic_store_n(&t->state, INTR_IDLE, __ATOMIC_RELEASE);
+}
+
+PlatIntr *plat_intr_self(void) {
+    static PlatMutex install = PLAT_MUTEX_INIT;
+    if (!__atomic_load_n(&intr_ready, __ATOMIC_ACQUIRE)) {
+        plat_mutex_lock(&install);
+        if (!intr_ready) {
+            struct sigaction sa = {.sa_sigaction = intr_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
+            sigemptyset(&sa.sa_mask);
+            if (!sigaction(INTR_SIG, &sa, NULL)) __atomic_store_n(&intr_ready, 1, __ATOMIC_RELEASE);
+        }
+        plat_mutex_unlock(&install);
+    }
+    if (!intr_ready) return NULL;
+    PlatIntr *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->pt = pthread_self();
+    intr_me = t;
+    return t;
+}
+
+void plat_intr_free(PlatIntr *t) {
+    if (!t) return;
+    if (intr_me == t) intr_me = NULL;
+    free(t);
+}
+
+int plat_intr_stop(PlatIntr *t, uint64_t *rip, uint64_t *rsp) {
+    int32_t idle = INTR_IDLE;
+    if (!__atomic_compare_exchange_n(&t->state, &idle, INTR_REQ, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    if (pthread_kill(t->pt, INTR_SIG)) {
+        __atomic_store_n(&t->state, INTR_IDLE, __ATOMIC_RELEASE);
+        return 0;
+    }
+    uint64_t end = plat_now_ns() + INTR_WAIT_NS;
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != INTR_STOPPED) {
+        if (plat_now_ns() < end) {
+            plat_pause();
+            continue;
+        }
+        int32_t req = INTR_REQ;
+        if (__atomic_compare_exchange_n(&t->state, &req, INTR_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    }
+    *rip = t->rip;
+    *rsp = t->rsp;
+    return 1;
+}
+
+int plat_intr_resume(PlatIntr *t, uint64_t to) {
+    t->to = to;
+    __atomic_store_n(&t->state, INTR_GO, __ATOMIC_RELEASE);
+    return 1;
+}
+
+// ---- fibers: linux.c's stack switch, unchanged (pure x86-64; checked on the console by XC2PS5-probe-1).
+
+struct PlatFiber {
+    void *sp;
+    void *stack;
+    size_t size;
+};
+
+void plat_fiber_swap(void **save, void *load);
+void plat_fiber_entry(void);
+__asm__(".text\n"
+        ".globl plat_fiber_swap\n"
+        ".type plat_fiber_swap, @function\n"
+        ".p2align 4\n"
+        "plat_fiber_swap:\n"
+        "    .cfi_startproc\n"
+        "    pushq %rbp\n"
+        "    pushq %rbx\n"
+        "    pushq %r12\n"
+        "    pushq %r13\n"
+        "    pushq %r14\n"
+        "    pushq %r15\n"
+        "    subq $16, %rsp\n"
+        "    stmxcsr 8(%rsp)\n"
+        "    fnstcw (%rsp)\n"
+        "    movq %rsp, (%rdi)\n"
+        "    movq %rsi, %rsp\n"
+        "    fldcw (%rsp)\n"
+        "    ldmxcsr 8(%rsp)\n"
+        "    addq $16, %rsp\n"
+        "    popq %r15\n"
+        "    popq %r14\n"
+        "    popq %r13\n"
+        "    popq %r12\n"
+        "    popq %rbx\n"
+        "    popq %rbp\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size plat_fiber_swap, .-plat_fiber_swap\n"
+        ".globl plat_fiber_entry\n"
+        ".type plat_fiber_entry, @function\n"
+        ".p2align 4\n"
+        "plat_fiber_entry:\n"
+        "    movq %r13, %rdi\n"
+        "    callq *%r12\n"
+        "    ud2\n"
+        ".size plat_fiber_entry, .-plat_fiber_entry\n");
+
+static __thread PlatFiber *fiber_cur;
+static __thread PlatFiber fiber_own;
+
+PlatFiber *plat_fiber_self(void) {
+    if (!fiber_cur) fiber_cur = &fiber_own;
+    return fiber_cur;
+}
+
+void plat_fiber_unself(void) { fiber_cur = NULL; }
+
+PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
+    PlatFiber *f = calloc(1, sizeof *f);
+    if (!f) return NULL;
+    void *m = mmap(NULL, stack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) {
+        free(f);
+        return NULL;
+    }
+    mprotect(m, 16384, PROT_NONE);   // the lowest native page faults on an overflow
+    f->stack = m, f->size = stack;
+    uint64_t *top = (uint64_t *)(((uintptr_t)m + stack) & ~(uintptr_t)15);
+    uint64_t *sp = top - 11;   // as linux.c: fpu state, r15, r14, r13, r12, rbx, rbp, return address, 2 words of padding
+    sp[0] = 0x037f;
+    sp[1] = 0x1f80;
+    sp[2] = sp[3] = 0;
+    sp[4] = (uint64_t)(uintptr_t)arg;
+    sp[5] = (uint64_t)(uintptr_t)fn;
+    sp[6] = sp[7] = 0;
+    sp[8] = (uint64_t)(uintptr_t)plat_fiber_entry;
+    sp[9] = sp[10] = 0;
+    f->sp = sp;
+    return f;
+}
+
+void plat_fiber_switch(PlatFiber *to) {
+    PlatFiber *from = fiber_cur;
+    fiber_cur = to;
+    plat_fiber_swap(&from->sp, to->sp);
+}
+
+void plat_fiber_free(PlatFiber *f) {
+    if (!f) return;
+    if (f->stack) munmap(f->stack, f->size);
+    free(f);
+}
+
+// ---- time: the TSC, at sceKernelGetTscFrequency (1.596 GHz on the console)
+
+static PlatScale tsc_ns;
+static uint64_t tsc_hz;
+
+__attribute__((constructor)) static void time_init(void) {
+    tsc_hz = sceKernelGetTscFrequency();
+    if (!tsc_hz) tsc_hz = 1000000000u;
+    tsc_ns = plat_scale(1000000000u, tsc_hz);
+    start_tsc = __builtin_ia32_rdtsc();
+    main_thread = pthread_self();
+}
+
+uint64_t plat_now_ns(void) { return plat_scaled(tsc_ns, __builtin_ia32_rdtsc()); }
+uint64_t plat_counter(void) { return __builtin_ia32_rdtsc(); }
+uint64_t plat_counter_hz(void) { return tsc_hz; }
+void plat_timer_1ms(void) {}
+int plat_no_power_throttling(void) { return 0; }
+
+#define PLAT_SPIN_NS 100000u
+
+static void nap_ns(uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+void plat_sleep_ns(uint64_t ns) {
+    uint64_t end = plat_now_ns() + ns;
+    if (ns > PLAT_SPIN_NS) nap_ns(ns - PLAT_SPIN_NS);
+    while (plat_now_ns() < end) sched_yield();
+}
+
+void plat_wait_ns(uint64_t ns) { nap_ns(ns); }
+void plat_sleep_ms(uint32_t ms) { nap_ns((uint64_t)ms * 1000000u); }
+
+// ---- locks: linux.c's reader-writer word and sequence-number condition variable, on FreeBSD's _umtx_op (private
+// waits on a 32-bit word, which is what Linux's futex gives).
+
+#define LK_W 0x80000000u
+#define LK_S 0x40000000u
+#define LK_R 0x3fffffffu
+#define LK_SPINS 64
+
+// Sleeps while *w == val, at most ns (0: no limit); 0 on timeout.
+static int word_wait(volatile uint32_t *w, uint32_t val, uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    // A timespec of its size or less in uaddr2 is a relative timeout (FreeBSD's umtx_copyin_umtx_time)
+    int r = _umtx_op((void *)w, UMTX_OP_WAIT_UINT_PRIVATE, val, ns ? (void *)sizeof ts : NULL, ns ? &ts : NULL);
+    return !(r == -1 && errno == ETIMEDOUT);
+}
+
+static void word_wake(volatile uint32_t *w, int n) { _umtx_op((void *)w, UMTX_OP_WAKE_PRIVATE, (u_long)n, NULL, NULL); }
+
+static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)&m->p; }
+
+static void lk_sleep(volatile uint32_t *w, uint32_t s) {
+    if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    word_wait(w, s | LK_S, 0);
+}
+
+static void lk_wake(volatile uint32_t *w) {
+    __atomic_fetch_and(w, ~LK_S, __ATOMIC_RELAXED);
+    word_wake(w, 0x7fffffff);
+}
+
+void plat_mutex_init(PlatMutex *m) { m->p = 0; }
+
+int plat_mutex_trylock(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (!(s & (LK_W | LK_R)))
+        if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
+void plat_mutex_lock(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    for (int spin = 0;; spin++) {
+        uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!(s & (LK_W | LK_R))) {
+            if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (spin < LK_SPINS) plat_pause();
+        else lk_sleep(w, s);
+    }
+}
+
+void plat_mutex_unlock(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    uint32_t s = __atomic_fetch_and(w, ~LK_W, __ATOMIC_RELEASE);
+    if (s & LK_S) lk_wake(w);
+}
+
+int plat_mutex_trylock_shared(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (!(s & (LK_W | LK_S)))
+        if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
+void plat_mutex_lock_shared(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    for (int spin = 0;; spin++) {
+        uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!(s & (LK_W | LK_S))) {
+            if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (spin < LK_SPINS) plat_pause();
+        else lk_sleep(w, s);
+    }
+}
+
+void plat_mutex_unlock_shared(PlatMutex *m) {
+    volatile uint32_t *w = lk(m);
+    uint32_t s = __atomic_sub_fetch(w, 1, __ATOMIC_RELEASE);
+    if (!(s & LK_R) && (s & LK_S)) lk_wake(w);
+}
+
+static inline volatile uint32_t *cv(PlatCond *c) { return (volatile uint32_t *)&c->p; }
+
+void plat_cond_init(PlatCond *c) { c->p = 0; }
+
+void plat_cond_wait(PlatCond *c, PlatMutex *m) {
+    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    plat_mutex_unlock(m);
+    word_wait(cv(c), seq, 0);
+    plat_mutex_lock(m);
+}
+
+int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
+    uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
+    plat_mutex_unlock(m);
+    int woken = ns ? word_wait(cv(c), seq, ns) : 0;
+    plat_mutex_lock(m);
+    return woken;
+}
+
+void plat_cond_signal(PlatCond *c) {
+    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
+    word_wake(cv(c), 1);
+}
+
+void plat_cond_broadcast(PlatCond *c) {
+    __atomic_add_fetch(cv(c), 1, __ATOMIC_RELEASE);
+    word_wake(cv(c), 0x7fffffff);
+}
+
+// ---- files. A title has no working directory: relative paths are under the data folder.
+
+// path, made absolute against the data folder when it is relative, in buf.
+static const char *abs_path(const char *path, char *buf, size_t cap) {
+    if (path[0] == '/') return path;
+    snprintf(buf, cap, "%s%s", data_dir, path);
+    return buf;
+}
+#define ABS(p) char p##_abs[PLAT_PATH_MAX]; p = abs_path(p, p##_abs, sizeof p##_abs)
+
+int plat_file_exists(const char *path) {
+    ABS(path);
+    struct stat st;
+    return !stat(path, &st) && !S_ISDIR(st.st_mode);
+}
+
+int plat_dir_exists(const char *path) {
+    ABS(path);
+    struct stat st;
+    return !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+
+int plat_full_path(const char *path, char *out, size_t cap) {
+    if (path[0] == '/') return snprintf(out, cap, "%s", path) < (int)cap;
+    return snprintf(out, cap, "%s%s", data_dir, path) < (int)cap;
+}
+
+void plat_file_mkdir_p(const char *path) {
+    char tmp[PLAT_PATH_MAX];
+    ABS(path);
+    if (snprintf(tmp, sizeof tmp, "%s", path) >= (int)sizeof tmp) return;
+    for (char *p = tmp + 1; *p; p++)
+        if (*p == '/' || *p == '\\') {
+            char c = *p;
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = c;
+        }
+    mkdir(tmp, 0755);
+}
+
+static int write_all(int fd, const void *data, size_t n) {
+    const uint8_t *p = data;
+    while (n) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return 0;
+        p += k, n -= (size_t)k;
+    }
+    return 1;
+}
+
+uint8_t *plat_file_read(const char *path, uint64_t *size) {
+    ABS(path);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    uint8_t *buf = NULL;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1ll << 30)) {
+        buf = malloc((size_t)st.st_size + 1);
+        size_t got = 0;
+        while (buf && got < (size_t)st.st_size) {
+            ssize_t k = read(fd, buf + got, (size_t)st.st_size - got);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            got += (size_t)k;
+        }
+        if (buf && got != (size_t)st.st_size) free(buf), buf = NULL;
+        if (buf) buf[st.st_size] = 0, *size = (uint64_t)st.st_size;
+    }
+    close(fd);
+    return buf;
+}
+
+int plat_file_write(const char *path, const void *data, size_t n) {
+    ABS(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    int ok = write_all(fd, data, n);
+    return close(fd) == 0 && ok;
+}
+
+PlatAppend *plat_append_open(const char *path) {
+    ABS(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    return fd < 0 ? NULL : (PlatAppend *)(intptr_t)(fd + 1);
+}
+
+int plat_append_write(PlatAppend *f, const void *data, size_t n) {
+    int fd = (int)(intptr_t)f - 1;
+    ssize_t k;
+    do k = write(fd, data, n);
+    while (k < 0 && errno == EINTR);
+    return k == (ssize_t)n;
+}
+
+static void sync_dir_of(const char *path) {
+    char dir[PLAT_PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return;
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    if (slash == dir) slash[1] = 0;
+    else *slash = 0;
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+int plat_file_replace(const char *from, const char *to) {
+    ABS(from);
+    ABS(to);
+    if (rename(from, to)) return 0;
+    sync_dir_of(to);
+    return 1;
+}
+
+int plat_file_write_atomic(const char *path, const void *data, size_t n) {
+    ABS(path);
+    if (access(path, W_OK) && errno != ENOENT) return 0;
+    char tmp[PLAT_PATH_MAX + 48];
+    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.tmp", path, plat_process_id(), plat_thread_id());
+    if (len < 0 || len >= (int)sizeof tmp) return 0;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    int ok = write_all(fd, data, n) && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    if (ok && !rename(tmp, path)) {
+        sync_dir_of(path);
+        return 1;
+    }
+    unlink(tmp);
+    return 0;
+}
+
+int plat_file_flush(const char *path) {
+    ABS(path);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return 0;
+    int ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+
+int plat_file_sync(FILE *f) { return !fflush(f) && !fsync(fileno(f)); }
+
+void plat_file_delete(const char *path) {
+    ABS(path);
+    unlink(path);
+}
+
+int plat_file_truncate(const char *path, uint64_t size) {
+    ABS(path);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return 0;
+    int ok = ftruncate(fd, (off_t)size) == 0;
+    close(fd);
+    return ok;
+}
+
+int64_t plat_file_size(const char *path) {
+    ABS(path);
+    struct stat st;
+    return stat(path, &st) ? -1 : (int64_t)st.st_size;
+}
+
+int plat_file_set_readonly(const char *path, int on) {
+    ABS(path);
+    struct stat st;
+    if (stat(path, &st)) return 0;
+    mode_t m = on ? st.st_mode & ~(mode_t)0222 : st.st_mode | S_IWUSR;
+    return chmod(path, m & 07777) == 0;
+}
+
+int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name, void *ctx), void *ctx) {
+    ABS(dir);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    size_t el = strlen(ext);
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t n = strlen(e->d_name);
+        if (n < el || strcmp(e->d_name + n - el, ext) || e->d_name[0] == '.') continue;
+        if (!cb(e->d_name, ctx)) break;
+    }
+    closedir(d);
+    return 1;
+}
+
+// A PlatFile is the descriptor + 1, so descriptor 0 is not NULL.
+static int fd_of(PlatFile *f) { return (int)(intptr_t)f - 1; }
+static PlatFile *file_of(int fd) { return fd < 0 ? NULL : (PlatFile *)(intptr_t)(fd + 1); }
+
+PlatFile *plat_file_open(const char *path) {
+    ABS(path);
+    return file_of(open(path, O_RDONLY));
+}
+
+PlatFile *plat_file_open_unbuffered(const char *path) {
+    ABS(path);
+    return file_of(open(path, O_RDONLY | O_DIRECT));
+}
+
+void plat_file_close(PlatFile *f) {
+    if (f) close(fd_of(f));
+}
+
+// The kernel's write into an armed (write-watched) guest page fails with EFAULT instead of faulting: disarm the
+// buffer first, as a CPU write would.
+int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
+    ps5_mem_will_write((uint64_t)(uintptr_t)buf, n);
+    ssize_t k;
+    do k = pread(fd_of(f), buf, n, (off_t)off);
+    while (k < 0 && errno == EINTR);
+    return k >= 0 ? k : errno == EFAULT ? -2 : -1;
+}
+
+int plat_file_id(PlatFile *f, PlatFileId *out) {
+    struct stat st;
+    if (fstat(fd_of(f), &st)) return 0;
+    *out = (PlatFileId){(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
+                        (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec,
+                        (uint64_t)st.st_ctim.tv_sec * 1000000000u + (uint64_t)st.st_ctim.tv_nsec};
+    return 1;
+}
+
+// Not mapped: what a file mapping costs the title's small flexible memory is not known yet (romfs.c falls back to
+// positional reads).
+const void *plat_file_map(PlatFile *f) {
+    (void)f;
+    return NULL;
+}
+
+static int fs_err(int e) {
+    switch (e) {
+    case ENOENT: case ENOTDIR: return PLAT_FS_NOT_FOUND;
+    case EEXIST: return PLAT_FS_EXISTS;
+    case ENOTEMPTY: return PLAT_FS_NOT_EMPTY;
+    case EBUSY: case ETXTBSY: return PLAT_FS_BUSY;
+    default: return PLAT_FS_ERROR;
+    }
+}
+
+int plat_fs_kind(const char *path) {
+    ABS(path);
+    struct stat st;
+    if (lstat(path, &st)) return PLAT_FS_MISSING;
+    return S_ISLNK(st.st_mode) ? PLAT_FS_LINK : S_ISDIR(st.st_mode) ? PLAT_FS_DIR : PLAT_FS_FILE;
+}
+
+int plat_fs_mkdir(const char *path) {
+    ABS(path);
+    return mkdir(path, 0755) ? fs_err(errno) : PLAT_FS_OK;
+}
+
+int plat_fs_rmdir(const char *path) {
+    ABS(path);
+    return rmdir(path) ? fs_err(errno) : PLAT_FS_OK;
+}
+
+int plat_fs_unlink(const char *path) {
+    ABS(path);
+    return unlink(path) ? fs_err(errno) : PLAT_FS_OK;
+}
+
+// No renameat2 here: the check before the rename could race another process, but nothing else writes the title's
+// save folder.
+int plat_fs_rename(const char *from, const char *to, int durable) {
+    ABS(from);
+    ABS(to);
+    struct stat st;
+    if (!lstat(to, &st)) return PLAT_FS_EXISTS;
+    if (rename(from, to)) return fs_err(errno);
+    if (durable) {
+        sync_dir_of(from);
+        sync_dir_of(to);
+    }
+    return PLAT_FS_OK;
+}
+
+// No module a title loads exports link(); fs_host.c copies the file when the link fails.
+int plat_fs_link(const char *existing, const char *path) {
+    (void)existing, (void)path;
+    return PLAT_FS_ERROR;
+}
+
+int plat_fs_links(const char *path) {
+    ABS(path);
+    struct stat st;
+    return stat(path, &st) ? 0 : (int)st.st_nlink;
+}
+
+void plat_fs_sync_dir(const char *path) {
+    ABS(path);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
+    ABS(dir);
+    DIR *d = opendir(dir);
+    if (!d) return fs_err(errno);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char full[PLAT_PATH_MAX];
+        if (snprintf(full, sizeof full, "%s/%s", dir, e->d_name) >= (int)sizeof full) continue;
+        struct stat st;
+        if (lstat(full, &st)) continue;
+        int kind = S_ISLNK(st.st_mode) ? PLAT_FS_LINK : S_ISDIR(st.st_mode) ? PLAT_FS_DIR : PLAT_FS_FILE;
+        if (!cb(e->d_name, kind, kind == PLAT_FS_FILE ? (uint64_t)st.st_size : 0, ctx)) break;
+    }
+    closedir(d);
+    return PLAT_FS_OK;
+}
+
+PlatFile *plat_fs_open(const char *path, int write, int *err) {
+    ABS(path);
+    struct stat st;
+    int fd = open(path, write ? O_RDWR : O_RDONLY);
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) {
+        close(fd);
+        fd = -1, errno = ENOENT;
+    }
+    if (fd < 0 && err) *err = fs_err(errno);
+    return file_of(fd);
+}
+
+PlatFile *plat_fs_create(const char *path, int *err) {
+    ABS(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 && err) *err = fs_err(errno);
+    return file_of(fd);
+}
+
+int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
+    ssize_t k;
+    do k = pwrite(fd_of(f), buf, n, (off_t)off);
+    while (k < 0 && errno == EINTR);
+    return k;
+}
+
+int plat_file_set_size(PlatFile *f, uint64_t size) { return ftruncate(fd_of(f), (off_t)size) ? fs_err(errno) : 0; }
+int plat_file_fsync(PlatFile *f) { return fsync(fd_of(f)) == 0; }
+
+int plat_temp_dir(char *out, size_t cap) {
+    char dir[PLAT_PATH_MAX];
+    snprintf(dir, sizeof dir, "%stmp", data_dir);
+    mkdir(dir, 0755);
+    return snprintf(out, cap, "%s", dir) < (int)cap;
+}
+
+int plat_exe_path(char *out, size_t cap) { return snprintf(out, cap, "/app0/eboot.bin") < (int)cap; }
+
+size_t plat_getenv(const char *name, char *out, size_t cap) {
+    const char *v = getenv(name);
+    size_t n = v ? strlen(v) : 0;
+    if (!n || n >= cap) return 0;
+    memcpy(out, v, n + 1);
+    return n;
+}
+
+// The system language setting (SCE_SYSTEM_SERVICE_PARAM_ID_LANG), in the console's numbering.
+static const char *const lang_tags[] = {
+    "ja-JP", "en-US", "fr-FR", "es-ES", "de-DE", "it-IT", "nl-NL", "pt-PT", "ru-RU", "ko-KR", "zh-TW", "zh-CN",
+    "fi-FI", "sv-SE", "da-DK", "nb-NO", "pl-PL", "pt-BR", "en-GB", "tr-TR", "es-419", "ar-AE", "fr-CA", "cs-CZ",
+    "hu-HU", "el-GR", "ro-RO", "th-TH", "vi-VN", "id-ID", "uk-UA",
+};
+
+const char *plat_ui_language(void) {
+    static const char *tag;
+    if (!tag) {
+        int v = -1;
+        tag = !sceSystemServiceParamGetInt(1, &v) && v >= 0 && v < (int)(sizeof lang_tags / sizeof *lang_tags)
+                  ? lang_tags[v] : "";
+    }
+    return tag;
+}
+
+const char *plat_user_locale(void) { return plat_ui_language(); }
+
+// The console's own fonts are not known to be readable by a title; the menu falls back to its built-in font.
+int plat_font_path(const char *lang, char *out, size_t cap, int *face) {
+    (void)lang, (void)out, (void)cap;
+    *face = 0;
+    return 0;
+}
+
+int plat_os_version(char *out, size_t cap) {
+    struct ps5_kernel_sw_version v = {.size = sizeof v};
+    if (sceKernelGetSystemSwVersion(&v)) return snprintf(out, cap, "PlayStation 5") < (int)cap;
+    return snprintf(out, cap, "PlayStation 5 (system software %.28s)", v.text) < (int)cap;
+}
+
+int plat_stderr_console(void) { return 0; }
+
+int plat_stderr_path(char *out, size_t cap) {
+    if (!stderr_file[0]) return 0;
+    return snprintf(out, cap, "%s", stderr_file) < (int)cap;
+}
+
+// ---- process
+
+// A title must not exit(): the shell closes it (SIGSYS dialog otherwise, as the PS2 ports found).
+void plat_exit(int code) {
+    fprintf(stderr, "platform: closing the title (status %d)\n", code);
+    fflush(stdout);
+    fflush(stderr);
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sceKernelUsleep(100000);
+}
+
+void plat_reexec(void) {
+    fprintf(stderr, "FATAL: the guest address space could not be reserved, and a title cannot start itself again\n");
+    ps5_notify("XC2 could not reserve its memory. Restart the game.");
+    plat_exit(70);
+}
+
+int plat_setenv(const char *name, const char *value) {
+    return (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+}
+
+uint32_t plat_process_id(void) { return (uint32_t)getpid(); }
+
+uint64_t plat_process_cpu_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+uint64_t plat_process_uptime_ns(void) { return plat_scaled(tsc_ns, __builtin_ia32_rdtsc() - start_tsc); }
+
+uint64_t plat_unix_time_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+void plat_local_time(struct tm *out) {
+    time_t t = time(NULL);
+    localtime_r(&t, out);
+}
+
+#define PLAT_TIME_MAX 32535215999ll   // the Windows CRT's range, as linux.c
+
+int plat_localtime(int64_t unix_s, struct tm *out) {
+    time_t t = (time_t)unix_s;
+    return unix_s >= 0 && unix_s <= PLAT_TIME_MAX && localtime_r(&t, out) != NULL;
+}
+
+int plat_gmtime(int64_t unix_s, struct tm *out) {
+    time_t t = (time_t)unix_s;
+    return unix_s >= 0 && unix_s <= PLAT_TIME_MAX && gmtime_r(&t, out) != NULL;
+}
+
+// FreeBSD has no `timezone` variable: the offset of the local time now, less an hour when it is summer time.
+long plat_tz_west(void) {
+    time_t t = time(NULL);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return 0;
+    return -(long)tm.tm_gmtoff + (tm.tm_isdst > 0 ? 3600 : 0);
+}
+
+// A title cannot start programs.
+int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
+    (void)env_name, (void)env_value, (void)timeout_ms;
+    if (cap) out[0] = 0;
+    return -1;
+}
+
+int plat_run(const char *const *argv, const char *cwd, PlatOutput on_output, void *ctx, uint32_t timeout_ms) {
+    (void)argv, (void)cwd, (void)on_output, (void)ctx, (void)timeout_ms;
+    return -1;
+}
+
+int plat_restart(const char *env_name, const char *env_value) {
+    (void)env_name, (void)env_value;
+    return 0;
+}
+
+int plat_random(void *out, size_t n) {
+    uint8_t *p = out;
+    while (n) {
+        size_t k = n < 64 ? n : 64;   // the console hands out at most 64 bytes a call
+        if (sceRandomGetRandomNumber(p, k)) return 0;
+        p += k, n -= k;
+    }
+    return 1;
+}
+
+// ---- desktop: none on a console
+
+int plat_clipboard_set(const char *utf8) {
+    (void)utf8;
+    return 0;
+}
+
+void plat_fatal_notice(const char *utf8) { ps5_notify(utf8); }
+int plat_folder_can_open(void) { return 0; }
+
+int plat_open_folder(const char *path) {
+    (void)path;
+    return 0;
+}
+
+// ---- dynamic libraries: a title cannot load one (RADV is linked in)
+
+void *plat_lib_open(const char *name) {
+    (void)name;
+    return NULL;
+}
+
+void *plat_lib_sym(void *lib, const char *name) {
+    (void)lib, (void)name;
+    return NULL;
+}
+
+void plat_lib_close(void *lib) { (void)lib; }
+
+// ---- machine load: the title's direct memory stands for the machine's memory; no CPU or GPU counters yet.
+
+struct PlatLoad { uint64_t proc_ns, at_ns; };
+
+PlatLoad *plat_load_open(const uint8_t *gpu_luid) {
+    (void)gpu_luid;
+    return calloc(1, sizeof(PlatLoad));
+}
+
+void plat_load_close(PlatLoad *l) { free(l); }
+
+void plat_cpu_load(PlatLoad *l, float *total_pct, float *proc_pct, float *temp_c) {
+    *total_pct = *proc_pct = *temp_c = -1;
+    if (!l) return;
+    uint64_t p = plat_process_cpu_ns(), now = plat_now_ns();
+    if (p && l->at_ns && now > l->at_ns)
+        *proc_pct = (float)(100.0 * (double)(p - l->proc_ns) / ((double)(now - l->at_ns) * plat_cpu_count()));
+    l->proc_ns = p, l->at_ns = now;
+}
+
+void plat_gpu_load(PlatLoad *l, float *load_pct, float *vram_used_mb) {
+    (void)l;
+    *load_pct = *vram_used_mb = -1;
+}
+
+void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb) {
+    int64_t total = sceKernelGetDirectMemorySize(), phys = 0;
+    size_t avail = 0;
+    sceKernelAvailableDirectMemorySize(0, total, 0x10000, &phys, &avail);
+    *total_mb = total > 0 ? (float)(total >> 20) : -1;
+    *used_mb = *proc_mb = total > 0 ? (float)((total - (int64_t)avail) >> 20) : -1;
+}
+
+void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
+    float used, total, proc;
+    plat_mem_info(&used, &total, &proc);
+    *resident = *private_bytes = proc > 0 ? (uint64_t)proc << 20 : 0;
+}
+
+// ---- child processes: a title cannot start one. The shader translator's answers come from the cache the PC
+// prepared (docs/ps5.md, "Shaders").
+
+PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
+    (void)exe, (void)arg;
+    if (err) *err = ENOSYS;
+    return NULL;
+}
+
+void plat_child_stop(PlatChild *c) { (void)c; }
+
+int plat_child_write(PlatChild *c, const void *data, size_t n) {
+    (void)c, (void)data, (void)n;
+    return 0;
+}
+
+long plat_child_read(PlatChild *c, void *buf, size_t cap) {
+    (void)c, (void)buf, (void)cap;
+    return -1;
+}

@@ -14,6 +14,8 @@
 #include "joystick/SDL_sysjoystick.h"
 #include "joystick/SDL_joystick_c.h"
 
+#include <stdio.h>
+
 #include "platform.h"
 
 /* Joystick buttons, in this order */
@@ -193,12 +195,13 @@ static void PS5_JoystickUpdate(SDL_Joystick *joystick)
     if (!pad_player((int)joystick->instance_id - 1, &pad) || (pad.held & PAD_INTERCEPTED)) {
         return;
     }
-    /* XC2: the first button changes go to stderr, so a log shows whether presses reach SDL */
+    /* XC2: the first button changes go to stderr (logs/stderr.log; SDL_Log does not reach it on the console), so a
+     * log shows whether presses reach SDL */
     static uint32_t last_held;
     static int changes_logged;
     if (pad.held != last_held && changes_logged < 20) {
         changes_logged++;
-        SDL_Log("ps5 pad: player %d buttons %#x -> %#x", (int)joystick->instance_id - 1, (unsigned)last_held,
+        fprintf(stderr, "ps5 pad: player %d buttons %#x -> %#x\n", (int)joystick->instance_id - 1, (unsigned)last_held,
                 (unsigned)pad.held);
     }
     last_held = pad.held;

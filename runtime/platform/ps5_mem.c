@@ -48,7 +48,7 @@ int sceKernelGetPageTableStats(int *cpu_total, int *cpu_free, int *gpu_total, in
 
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // a guest page; PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 enum { W_UNTRACKED, W_ARMED, W_ARMING, W_DIRTY };          // a watched native page
-enum { U_RESERVED = 1, U_WATCH = 2 };                     // a unit
+enum { U_RESERVED = 1, U_WATCH = 2, U_STACK = 4 };       // a unit; U_STACK: backed when a fault reaches it
 
 // One GiB of the guest range. Made at the first reservation that touches it, never freed.
 typedef struct {
@@ -315,6 +315,64 @@ void *plat_mem_alloc(size_t n) {
     return r;
 }
 
+// ---- host thread stacks: a range of their own; freed stacks are kept reserved and handed out again by size.
+
+typedef struct FreeStack { uint64_t base, total; struct FreeStack *next; } FreeStack;
+static FreeStack *free_stacks;
+static uint64_t next_stack = PS5_STACKS_LO;
+
+void *ps5_stack_alloc(size_t size, size_t *total) {
+    uint64_t want = up(size ? size : PLAT_STACK_DEFAULT, UNIT) + UNIT;   // the lowest unit is the guard: never backed
+    uint64_t base = 0;
+    plat_mutex_lock(&vm_lock);
+    for (FreeStack **f = &free_stacks; *f; f = &(*f)->next)
+        if ((*f)->total == want) {
+            FreeStack *hit = *f;
+            *f = hit->next;
+            base = hit->base;
+            free(hit);
+            break;
+        }
+    if (!base && next_stack + want <= PS5_STACKS_HI && reserve_locked(next_stack, want, 0)) {
+        base = next_stack;
+        next_stack += want;
+    }
+    if (base) {
+        for (uint64_t u = base + UNIT; u < base + want; u += UNIT) chunk_of(u)->uf[unit_ix(u)] |= U_STACK;
+        uint64_t top = base + want, start = up(PS5_STACK_START, UNIT);
+        if (!commit_locked(top - start, top)) {
+            for (uint64_t u = base; u < top; u += UNIT) unback_unit(u);
+            base = 0;   // the range stays reserved, unused
+        }
+    }
+    plat_mutex_unlock(&vm_lock);
+    if (base) *total = want;
+    return (void *)(uintptr_t)base;
+}
+
+void ps5_stack_free(void *p, size_t total) {
+    uint64_t base = (uint64_t)(uintptr_t)p;
+    FreeStack *f = malloc(sizeof *f);
+    plat_mutex_lock(&vm_lock);
+    for (uint64_t u = base; u < base + total; u += UNIT) {
+        unback_unit(u);
+        for (uint64_t g = u; g < u + UNIT; g += GP) *gp_of(g) = PS_RESERVED;
+    }
+    if (f) f->base = base, f->total = total, f->next = free_stacks, free_stacks = f;
+    plat_mutex_unlock(&vm_lock);
+}
+
+// A fault in a stack's unbacked unit: back it, so the stack grows. From the fault handler, on the thread's signal
+// stack; no lock (only the thread that owns the stack reaches its units).
+static int stack_grow(uint64_t addr) {
+    Chunk *c = chunk_of(addr);
+    uint64_t u = down(addr, UNIT);
+    if (!c || !(c->uf[unit_ix(u)] & U_STACK) || c->phys[unit_ix(u)] >= 0) return 0;
+    if (!back_units(u, u + UNIT)) return 0;
+    for (uint64_t g = u; g < u + UNIT; g += GP) *gp_of(g) = PS_RW;
+    return 1;
+}
+
 // The title's code is mapped by the loader, not from direct memory: whether it may be made writable is the kernel's
 // call. 0 when it refuses (fnhook.c then reports the patch as not applied).
 int plat_code_write(void *dst, const void *src, size_t n) {
@@ -483,15 +541,16 @@ int plat_crash_dump(const char *path, const PlatCrash *c, const uint64_t (*range
 }
 
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
+    ucontext_t *u = uc;
+    const mcontext_t *m = &u->uc_mcontext;
+    long err = (long)m->mc_err;   // the page fault's error code: bit 1 write, bit 4 instruction fetch
+    uint64_t addr = (uint64_t)(uintptr_t)si->si_addr;
+    if ((sig == SIGSEGV || sig == SIGBUS) && stack_grow(addr)) return;
     if (guard && (sig == SIGSEGV || sig == SIGBUS)) {
         sigjmp_buf *j = guard;
         guard = NULL;
         siglongjmp(*j, 1);
     }
-    ucontext_t *u = uc;
-    const mcontext_t *m = &u->uc_mcontext;
-    long err = (long)m->mc_err;   // the page fault's error code: bit 1 write, bit 4 instruction fetch
-    uint64_t addr = (uint64_t)(uintptr_t)si->si_addr;
     if ((sig == SIGSEGV || sig == SIGBUS) && (err & 2)) {
         if (disarm(down(addr, NP))) {
             __atomic_add_fetch(&n_watch_faults, 1, __ATOMIC_RELAXED);

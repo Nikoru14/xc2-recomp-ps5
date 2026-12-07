@@ -148,9 +148,10 @@ static void memory_tests(void) {
     // Protections: read-only, then a write goes to the fault hook (memory.c's freeze and thaw)
     plat_mem_fault_hook(fault_hook);
     uint64_t ro = heap + 8 * MiB;
-    CHECK(plat_mem_protect(ro, 0x1000, PLAT_PROT_READ), "protect read-only");
+    // A whole 16 KiB native page: one read-only 4 KiB guest page among writable ones stays writable natively
+    CHECK(plat_mem_protect(ro, 0x4000, PLAT_PROT_READ), "protect read-only");
     st = plat_mem_state(ro, ro + MiB, &end);
-    CHECK(st == PLAT_PROT_READ && end == ro + 0x1000, "plat_mem_state of the read-only page (%d)", st);
+    CHECK(st == PLAT_PROT_READ && end == ro + 0x4000, "plat_mem_state of the read-only page (%d)", st);
     *(volatile uint32_t *)(uintptr_t)(ro + 16) = 0x12345678;
     say("write into a read-only page: hook called %d times, value %#x", hook_calls,
         *(volatile uint32_t *)(uintptr_t)(ro + 16));
@@ -296,6 +297,15 @@ static void landing(void) {
     for (;;) plat_sleep_ms(1000);   // a redirected thread has no frame to return to: it stays parked
 }
 
+// Recursion 8 MiB deep on a 16 MiB stack: the stack grows into units backed by the fault handler
+static __attribute__((noinline)) uint64_t deep(int n) {
+    volatile uint8_t pad[4096];
+    pad[0] = (uint8_t)n;
+    return n ? deep(n - 1) + pad[0] : pad[0];
+}
+static volatile uint64_t deep_sum;
+static void deep_main(void *arg) { deep_sum = deep((int)(intptr_t)arg); }
+
 static PlatFiber *fib_main, *fib_other;
 static volatile int fib_rounds;
 static void fiber_fn(void *arg) {
@@ -322,6 +332,11 @@ static void thread_tests(void) {
         if (th[i]) plat_thread_join(th[i]);
     mem_line("joined");
     CHECK(made == 48, "threads started");
+    PlatThread *d = plat_thread_new(deep_main, (void *)(intptr_t)2000, "deep");
+    if (d) plat_thread_join(d);
+    say("8 MiB of recursion on a thread: sum %llu", (unsigned long long)deep_sum);
+    CHECK(deep_sum, "deep recursion");
+    mem_line("after the deep thread");
 
     // Mutex contention: 8 threads x 200000
     uint64_t t0 = plat_now_ns();
@@ -499,10 +514,13 @@ static void file_tests(void) {
     say("== the rest");
     char os[128] = "";
     plat_os_version(os, sizeof os);
+    say("os version done");
     uint8_t r[100];
     int rnd = plat_random(r, sizeof r);
+    say("random done");
     float used, total, proc;
     plat_mem_info(&used, &total, &proc);
+    say("memory info done");
     say("os \"%s\", language \"%s\", random %d (%02x%02x%02x%02x), memory %.0f/%.0f MiB, pid %u, tid %u", os,
         plat_ui_language(), rnd, r[0], r[1], r[2], r[3], used, total, plat_process_id(), plat_thread_id());
     CHECK(rnd, "plat_random");

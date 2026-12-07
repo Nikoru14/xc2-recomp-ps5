@@ -70,6 +70,8 @@ struct PlatThread {
     void *arg;
     char name[32];
     int prio;
+    void *stack;               // ps5_stack_alloc's, given back when the thread is joined
+    size_t stack_total;
     struct PlatThread *next;   // the live threads, for plat_process_affinity
 };
 
@@ -109,14 +111,21 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn, t->arg = arg;
     if (name) snprintf(t->name, sizeof t->name, "%s", name);
+    // Our own stack from direct memory, backed as it grows: pthread's comes from flexible memory, all committed
+    t->stack = ps5_stack_alloc(stack ? stack : PLAT_STACK_DEFAULT, &t->stack_total);
+    if (!t->stack) {
+        free(t);
+        return NULL;
+    }
     pthread_attr_t a;
     pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, stack ? stack : PLAT_STACK_DEFAULT);
+    pthread_attr_setstack(&a, t->stack, t->stack_total);
     live_add(t);
     int e = pthread_create(&t->t, &a, thread_main, t);
     pthread_attr_destroy(&a);
     if (e) {
         live_remove(t);
+        ps5_stack_free(t->stack, t->stack_total);
         free(t);
         return NULL;
     }
@@ -132,6 +141,7 @@ int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack
 void plat_thread_join(PlatThread *t) {
     pthread_join(t->t, NULL);
     live_remove(t);
+    ps5_stack_free(t->stack, t->stack_total);
     free(t);
 }
 
@@ -142,12 +152,14 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
     live_remove(t);
+    ps5_stack_free(t->stack, t->stack_total);
     free(t);
     return 1;
 }
 
 // The thread keeps using t->fn and t->arg, so the struct stays allocated (and listed: plat_process_affinity may set
-// the mask of a thread that ended, which the kernel refuses harmlessly).
+// the mask of a thread that ended, which the kernel refuses harmlessly). Its stack is not given back: nothing tells
+// when the thread is off it. Detached threads are few (helpers that run once).
 void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
 
 // The console's affinity calls take 16 bytes: one 64-bit mask and padding.

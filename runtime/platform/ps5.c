@@ -373,15 +373,23 @@ PlatFiber *plat_fiber_self(void) {
 
 void plat_fiber_unself(void) { fiber_cur = NULL; }
 
+// A fiber's stack comes from ps5_stack_alloc, as a thread's: direct memory that grows on demand. An mmap'd stack is
+// flexible memory, committed whole, and the 256 MiB the kernel asks for (kernel.c HOST_STACK) left no room for a second
+// fiber (XC2PS5-test-bridge2: "cannot create a host fiber" at frame 37). The reservation is capped at PS5_FIBER_STACK:
+// the stack range holds 16 GiB, shared with the threads.
+#define PS5_FIBER_STACK (32ull << 20)
+
 PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
     PlatFiber *f = calloc(1, sizeof *f);
     if (!f) return NULL;
-    void *m = mmap(NULL, stack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m == MAP_FAILED) {
+    size_t total = 0;
+    void *m = ps5_stack_alloc(stack < PS5_FIBER_STACK ? stack : PS5_FIBER_STACK, &total);
+    if (!m) {
+        fprintf(stderr, "platform: no stack for a fiber (%zu MiB asked)\n", stack >> 20);
         free(f);
         return NULL;
     }
-    mprotect(m, 16384, PROT_NONE);   // the lowest native page faults on an overflow
+    stack = total;   // the guard unit at the bottom is never backed, so an overflow faults
     f->stack = m, f->size = stack;
     uint64_t *top = (uint64_t *)(((uintptr_t)m + stack) & ~(uintptr_t)15);
     uint64_t *sp = top - 11;   // as linux.c: fpu state, r15, r14, r13, r12, rbx, rbp, return address, 2 words of padding
@@ -405,7 +413,7 @@ void plat_fiber_switch(PlatFiber *to) {
 
 void plat_fiber_free(PlatFiber *f) {
     if (!f) return;
-    if (f->stack) munmap(f->stack, f->size);
+    if (f->stack) ps5_stack_free(f->stack, f->size);
     free(f);
 }
 

@@ -54,8 +54,11 @@ echo "==> 4/5 lifting $install/exefs ($version)"
 "$py" recomp/gen.py --exefs "$install/exefs" --out "generated/$version" --patches "$patches"
 
 echo "==> 5/5 compiling and linking the PS5 title ($label)"
+# A home-screen icon of your own: put a 512x512 PNG named ps5-icon0.png into the install folder
+icon=()
+[[ -f $install/ps5-icon0.png ]] && icon=(--ps5-icon "$install/ps5-icon0.png")
 "$py" tools/build_game.py --target ps5 --version "$version" --exefs "$install/exefs" --romfs "$install/romfs" \
-    --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label"
+    --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label" "${icon[@]}"
 
 out=build/$version-ps5
 mkdir -p "$work/symbols"

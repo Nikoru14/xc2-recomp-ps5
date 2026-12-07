@@ -38,7 +38,7 @@ MODULE_SDK, COMPANION_SDK, FSELF_MAGIC = '0x02000009', '0x08050001', '0x1D3D154F
 class Ps5:
     """Where the PS5 toolchain and libraries are, from the command line."""
 
-    def __init__(self, vulkan, deps, label):
+    def __init__(self, vulkan, deps, label, icon=None):
         self.vulkan = Path(vulkan or DEFAULT_TOOLCHAIN / 'PS5_Vulkan').resolve()
         self.sdk = self.vulkan / '.deps' / 'native' / 'ps5-payload-sdk'
         self.radv = self.vulkan / '.deps' / 'native' / 'radv-release'
@@ -46,6 +46,11 @@ class Ps5:
         self.libc_prx = self.vulkan / 'runtime' / 'libc.prx'
         self.deps = Path(deps).resolve() if deps else None
         self.label = label
+        # A home-screen icon of the player's own (512x512 PNG), for a title they build for themselves: art with the
+        # game's logo or key art never goes into the repository or the public kit, whose icon is ps5/sce_sys's
+        self.icon = Path(icon).resolve() if icon else PS5 / 'sce_sys' / 'icon0.png'
+        if not self.icon.is_file():
+            sys.exit(f'build_game --target ps5: --ps5-icon {self.icon} not found')
         for need, what in ((self.sdk / 'bin' / 'prospero-clang', 'the payload SDK'),
                            (self.radv / 'lib' / 'libvulkan_radeon.ps5.a', "RADV's release archive"),
                            (self.tool, 'ps5-native-tool'), (self.libc_prx, 'libc.prx')):
@@ -143,7 +148,7 @@ class Ps5:
             param = param.replace(f'@{k}@', v)
         json.loads(param)
         (title / 'sce_sys' / 'param.json').write_text(param)
-        shutil.copy2(PS5 / 'sce_sys' / 'icon0.png', title / 'sce_sys' / 'icon0.png')
+        shutil.copy2(self.icon, title / 'sce_sys' / 'icon0.png')
         shutil.copy2(self.libc_prx, title / 'sce_module' / 'libc.prx')
         # What the runtime reads beside its executable, which is reported in the data folder (ps5.c plat_exe_path)
         data.mkdir(parents=True, exist_ok=True)

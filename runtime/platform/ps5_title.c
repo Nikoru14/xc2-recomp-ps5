@@ -32,12 +32,40 @@ static int writable(const char *dir) {
     return ok;
 }
 
+// A crash before the runtime installs its own report (crash.c crash_init, early in main): what and where, into
+// logs/crash-early.log.
+static void early_crash(const PlatCrash *c) {
+    char path[512];
+    snprintf(path, sizeof path, "%slogs/crash-early.log", ps5_data_dir());
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s (signal %u) at %#llx (eboot.bin+%#llx%s), access %d at %#llx\n", c->what, c->code,
+                (unsigned long long)c->rip, (unsigned long long)c->offset, c->module ? ", not in the title" : "",
+                c->access, (unsigned long long)c->addr);
+        for (int i = 0; i < c->nframes; i++)
+            fprintf(f, "  frame %d %#llx (+%#llx)\n", i, (unsigned long long)c->frames[i],
+                    (unsigned long long)(c->frames[i] - plat_exe_base()));
+        fclose(f);
+    }
+    fprintf(stderr, "ps5: crashed before the runtime's crash report: %s at %#llx; see %s\n", c->what,
+            (unsigned long long)c->rip, path);
+    ps5_notify("XC2 Recomp crashed while starting. See logs/crash-early.log");
+}
+
 // Before every other constructor: what they read (the data folder, the settings' defaults) is set first.
 __attribute__((constructor(101))) static void ps5_title_start(void) {
     sceSystemServiceHideSplashScreen();
     const char *dir = writable("/data/XC2/") ? "/data/XC2/" : writable("/download0/XC2/") ? "/download0/XC2/" : NULL;
     if (dir) ps5_set_data_dir(dir);
     char path[512];
+    // stderr into logs/stderr.log, new each start: everything rt_log writes, from before the runtime opens its own
+    // log (main.c log_open, which still writes logs/xc2.log: plat_stderr_path is not told about this file)
+    snprintf(path, sizeof path, "%slogs", ps5_data_dir());
+    plat_file_mkdir_p(path);
+    snprintf(path, sizeof path, "%slogs/stderr.log", ps5_data_dir());
+    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    fprintf(stderr, "ps5: %s starting, data folder %s\n", XC2_PS5_BUILD_LABEL, ps5_data_dir());
+    plat_crash_hook(early_crash);
     // RADV's compiled pipelines between launches (its default, /app0/radv-shader-cache, is read-only)
     snprintf(path, sizeof path, "%sradv-cache", ps5_data_dir());
     setenv("MESA_SHADER_CACHE_DIR", path, 0);
@@ -48,6 +76,11 @@ __attribute__((constructor(101))) static void ps5_title_start(void) {
     snprintf(msg, sizeof msg, dir ? "XC2 Recomp (%s) started" : "XC2 Recomp (%s): no writable data folder (/data/XC2/)",
              XC2_PS5_BUILD_LABEL);
     ps5_notify(msg);
+}
+
+// After the other constructors (the default priority runs last): main is next.
+__attribute__((constructor)) static void ps5_title_constructed(void) {
+    fprintf(stderr, "ps5: static constructors done; main is next\n");
 }
 
 void catchReturnFromMain(int status) {

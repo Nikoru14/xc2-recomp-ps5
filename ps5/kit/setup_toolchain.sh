@@ -58,6 +58,22 @@ if [[ ! -x $L/bin/clang ]]; then
     wget -q --show-progress "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$L.tar.xz"
     tar xf "$L.tar.xz" && rm "$L.tar.xz"
 fi
+# LLVM 22's release lld was built against libxml2.so.2, which Ubuntu 26.04 replaced with libxml2.so.16: ld.lld does
+# not start there. Its binaries look in $ORIGIN/../lib first, so libxml2 2.13 (the last with .so.2), built without
+# optional dependencies, goes into LLVM's own lib/ and nowhere else.
+if ldd "$L/bin/ld.lld" | grep -q 'libxml2.so.2 => not found'; then
+    echo "==> libxml2 2.13 for LLVM 22's linker (the system has no libxml2.so.2)"
+    [[ -d $T/src/libxml2/.git ]] ||
+        git clone -q --depth 1 --branch v2.13.8 https://github.com/GNOME/libxml2 "$T/src/libxml2"
+    cmake -S "$T/src/libxml2" -B "$T/src/libxml2-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+        -DCMAKE_INSTALL_PREFIX="$T/src/libxml2-install" -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_ICU=OFF \
+        -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_TESTS=OFF -DLIBXML2_WITH_PROGRAMS=OFF \
+        > "$T/libxml2-build.log" 2>&1 && cmake --build "$T/src/libxml2-build" >> "$T/libxml2-build.log" 2>&1 &&
+        cmake --install "$T/src/libxml2-build" >> "$T/libxml2-build.log" 2>&1 ||
+        { tail -30 "$T/libxml2-build.log" >&2; echo "setup_toolchain.sh: building libxml2 failed" >&2; exit 1; }
+    cp -a "$T/src/libxml2-install/lib/"libxml2.so.2* "$L/lib/"
+    "$L/bin/ld.lld" --version
+fi
 pin() {   # pin REPO COMMIT
     [[ -d $1/.git ]] && git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null && return
     mkdir -p "$1" && git -C "$1" init -q && git -C "$1" fetch -q --depth 1 "https://github.com/mihawk-99/$1" "$2"
@@ -97,6 +113,9 @@ if [[ ! -f $clc/build.ninja ]]; then
         -Dxmlconfig=disabled -Dtools= > "$T/clc-setup.log" 2>&1 ||
         { tail -40 "$T/clc-setup.log" >&2; echo "setup_toolchain.sh: configuring mesa_clc failed; log: $T/clc-setup.log" >&2; exit 1; }
 fi
+# A configuration that failed half way (no build.ninja) is started again from scratch
+[[ -d $V/.deps/work/radv-build-ps5-release && ! -f $V/.deps/work/radv-build-ps5-release/build.ninja ]] &&
+    rm -rf "$V/.deps/work/radv-build-ps5-release"
 (export LLVM_CONFIG=$T/$L/bin/llvm-config PATH=$T/$L/bin:$PATH; bash "$V/tools/build-radv.sh" release)
 
 echo "==> ps5-native-tool and libc.prx"

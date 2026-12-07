@@ -17,6 +17,7 @@
 #
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+trap 'echo "build_title_wsl.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 install=$(cd -- "${1:?usage: build_title_wsl.sh INSTALL_DIR [LABEL]}" && pwd)
 label=${2:-XC2PS5-test-$(date +%Y%m%d-%H%M)}
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)

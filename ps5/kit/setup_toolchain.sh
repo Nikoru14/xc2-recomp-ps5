@@ -13,6 +13,8 @@
 #
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+# Any step that fails says which (set -e alone ends the script without a word)
+trap 'echo "setup_toolchain.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 T=$(mkdir -p -- "${1:?toolchain directory}" && cd -- "$1" && pwd)
 [[ -f $T/.done ]] && { echo "PS5 toolchain: $T is ready"; exit 0; }
 sudo=; [[ $(id -u) -ne 0 ]] && sudo=sudo
@@ -34,7 +36,7 @@ export PATH=$T/venv/bin:$PATH
 cd "$T"
 if [[ ! -x $L/bin/clang ]]; then
     echo "==> LLVM 22"
-    wget -q "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$L.tar.xz"
+    wget -q --show-progress "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$L.tar.xz"
     tar xf "$L.tar.xz" && rm "$L.tar.xz"
 fi
 pin() {   # pin REPO COMMIT
@@ -66,12 +68,15 @@ cache=$S/subprojects/packagecache
     wget -q https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz -O "$cache/zlib-1.3.1.tar.gz"
 [[ -f $cache/zlib_1.3.1-1_patch.zip ]] ||
     wget -q https://github.com/mesonbuild/wrapdb/releases/download/zlib_1.3.1-1/zlib_1.3.1-1_patch.zip -O "$cache/zlib_1.3.1-1_patch.zip"
-if [[ ! -f $V/.deps/work/radv-clc-build/build.ninja ]]; then
-    LLVM_CONFIG=/usr/bin/llvm-config-18 meson setup "$V/.deps/work/radv-clc-build" "$S" -Dbuildtype=release \
+clc=$V/.deps/work/radv-clc-build
+if [[ ! -f $clc/build.ninja ]]; then
+    rm -rf "$clc"   # a setup that failed half way: meson will not set up over it
+    LLVM_CONFIG=/usr/bin/llvm-config-18 meson setup "$clc" "$S" -Dbuildtype=release \
         -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= -Dglx=disabled \
         -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled \
         -Dshared-llvm=enabled -Dbuild-tests=false -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled \
-        -Dxmlconfig=disabled -Dtools= > /dev/null
+        -Dxmlconfig=disabled -Dtools= > "$T/clc-setup.log" 2>&1 ||
+        { tail -40 "$T/clc-setup.log" >&2; echo "setup_toolchain.sh: configuring mesa_clc failed; log: $T/clc-setup.log" >&2; exit 1; }
 fi
 (export LLVM_CONFIG=$T/$L/bin/llvm-config PATH=$T/$L/bin:$PATH; bash "$V/tools/build-radv.sh" release)
 

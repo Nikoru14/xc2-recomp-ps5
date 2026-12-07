@@ -39,11 +39,18 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
   That is 32 GiB of mapped VA for the whole title, RADV included. `amm.pagetableMemorySizeInMib` in `param.json` does
   not raise it. Reserved-but-unmapped VA is free, so back guest memory lazily and give units back.
   A GPU read of reserved, unmapped VA ends the title.
-- **The guest address range.** mkw moved its modules away from `0x7000000000` (its `ps5-high144` layout: modules at
-  160 GiB, stack and heap at 144-158 GiB) because Hookshot reported a RADV reservation over 256-512 GiB. But
-  portworld-ps5 and hwai-ps5-recomp keep `FIRST_BASE = 0x7000000000` and run on the console, so the range can be
-  had, probably by reserving it before RADV starts. **The probe title must answer this** (reserve our ranges before
-  and after creating the Vulkan device). A different base would be an option in `recomp/layout.py`, not a PS5 hack.
+- **The guest address range.** At PS5_Vulkan's pinned Mesa (`1ba9874`), RADV places its device memory in a 256 GiB
+  region at `0x4000000000`-`0x8000000000`, handed out in 2 MiB granules from the bottom
+  (`src/amd/vulkan/winsys/ps5/radv_ps5_platform.c`), plus a 4 GiB window at `0x200000000` for 32-bit addressable
+  buffers. XC2's module, kernel and host-function windows (`0x7000000000`-`0x7020100000`) are inside that region.
+  RADV does not reserve the region up front: each allocation is a `sceKernelMapDirectMemory` with the next granule as
+  a hint, which the kernel takes only where nothing is mapped. So if the runtime reserves its ranges before Vulkan
+  starts (mem_init does), RADV's allocations land below them, and only after ~192 GiB of RADV allocations would one
+  reach `0x7000000000`. That explains why portworld-ps5 and hwai-ps5-recomp keep `FIRST_BASE = 0x7000000000`, while
+  mkw-pit-stop moved away from it (its `ps5-high144` layout) on Hookshot's report. The probe title checks it.
+- **Host-pointer import keeps the guest address.** RADV's `buffer_from_ptr` gives the application's memory GPU access
+  at the address the CPU uses (`radv_ps5_bo.c`), 16 KiB aligned, below 2^47. Guest memory must be direct memory for
+  that (the probe tests importing a direct-memory guest range).
 
 ### Write watch and shadow storage
 
@@ -84,6 +91,32 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
   `plat_lib_*` returns a sentinel for the Vulkan loader (eow `port_platform_ps5.c`).
 - ShadowMount+ keeps its own copy of `sce_sys` once a title is registered (`/user/app/<title>/sce_sys`).
 - Movies: eow decodes VP9 with libavcodec; we keep libvpx (needs a PS5 build, `--disable-asm` first).
+
+## Toolchain (built in the cloud session)
+
+PS5_Vulkan `7f492b4`, PS5_Mesa `1ba9874`, PS5_PayloadSDK `b83202b`, LLVM 22.1.8 (release tarball). PS5_Dusklight is
+no longer public; nothing in the build needs it. Two things differ from PS5_Vulkan's own instructions:
+
+- RADV's host-side `mesa_clc` tool needs a shared LLVM with libclang, libclc and the SPIR-V translator, which the
+  LLVM 22 tarball does not have. Configure `.deps/work/radv-clc-build` once with Ubuntu's LLVM 18
+  (`llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18`,
+  `LLVM_CONFIG=/usr/bin/llvm-config-18`), then run `tools/build-radv.sh release` with LLVM 22 first on PATH. The
+  console-side RADV is still built with the SDK's LLVM 22 clang.
+- Hosts a sandbox may block: `zlib.net` (zlib 1.3.2 for the SDK is also on github.com/madler/zlib releases, same
+  hash) and `wrapdb.mesonbuild.com` (Mesa's zlib wrap patch is also on the mesonbuild/wrapdb GitHub releases; put it
+  in `.deps/work/radv-src/subprojects/packagecache/`).
+
+`tools/rebuild-libc.sh` reproduces `libc.prx` with the release hash.
+
+## Title
+
+`PPSA94038` (the `04038` is from XC2's Switch title ID `0100E95004038000`), concept `94038`. The probe title uses
+content suffix `XC2RECOMPPS5PRB1` and the name "XC2 PS5 Probe"; the game title will get its own suffix.
+
+## Probe title
+
+`ps5/probe/` builds a title with no game code (`XC2PS5-probe-<n>`): see `ps5/probe/xc2_probe.c` for what it measures
+and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.log` (and `crash.log` if it crashes).
 
 ## Plan
 

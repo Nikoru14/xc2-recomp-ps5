@@ -1259,6 +1259,8 @@ def main():
     ap.add_argument('--ps5-deps', type=Path, help='--target ps5: the libraries ps5/kit/build_deps.sh built')
     ap.add_argument('--ps5-icon', type=Path, help='--target ps5: a 512x512 PNG for the home screen in place of the '
                                                   'repository\'s (for a title you build for yourself)')
+    ap.add_argument('--ps5-art', type=Path, help='--target ps5: a folder with pic0.dds and pic1.dds, the home-screen art '
+                                                 '(for a title you build for yourself)')
     ap.add_argument('--ps5-label', default='XC2PS5-dev',
                     help='--target ps5: the build\'s name in the start-up notification and the log')
     args = ap.parse_args()
@@ -1268,7 +1270,7 @@ def main():
             sys.exit('build_game --target ps5: build on Linux or WSL2 (docs/ps5.md)')
         if args.pgo_generate or args.pgo_use or args.toolchain or args.sysroot or args.cpu != 'v3':
             sys.exit('build_game --target ps5: --pgo-*, --toolchain, --sysroot and --cpu do not apply')
-        PS5 = ps5_build.Ps5(args.ps5_vulkan, args.ps5_deps, args.ps5_label, args.ps5_icon)
+        PS5 = ps5_build.Ps5(args.ps5_vulkan, args.ps5_deps, args.ps5_label, args.ps5_icon, args.ps5_art)
         EXE = 'eboot.elf'
         # ThinLTO with the SDK's linker is untried: per-file code for now
         args.no_lto, args.no_pgo = True, True

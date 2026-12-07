@@ -40,6 +40,21 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
+// Selection mode ("Select" in the window's title, entered by a click in the window) stops this process at its next
+// write to the console, and the game then waits for shaders that do not come: QuickEdit, which a click turns into
+// selection mode, is switched off for this window.
+public static class ConsoleQuickEdit {
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint mode);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint mode);
+    public static bool Off() {
+        IntPtr input = GetStdHandle(-10);   // STD_INPUT_HANDLE
+        uint mode;
+        if (!GetConsoleMode(input, out mode)) return false;
+        return SetConsoleMode(input, (mode & ~0x40u) | 0x80u);   // ENABLE_QUICK_EDIT_MODE off, ENABLE_EXTENDED_FLAGS on
+    }
+}
+
 // The console's side is runtime/platform/ps5.c (plat_child_*). Each request comes with the code file the translator
 // reads; it is written into a folder of this connection's own, the request's two paths are pointed there, and the
 // reply goes back with the .spv and .res.json the translator wrote:
@@ -151,6 +166,7 @@ public static class XlateRelay {
 $addresses = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } |
     Select-Object -ExpandProperty IPAddress
+if (-not [ConsoleQuickEdit]::Off()) { Write-Host "Do not click inside this window: a click pauses the server (press Esc to resume)." }
 Write-Host "XC2 shader translator server: $Translator"
 Write-Host "Put these two lines into /data/XC2/xc2.ini on the console (the address on the PS5's network):"
 foreach ($a in $addresses) { Write-Host "  xlate = tcp://${a}:$Port" }

@@ -78,8 +78,36 @@ __attribute__((constructor(101))) static void ps5_title_start(void) {
     ps5_notify(msg);
 }
 
+int main(int argc, char **argv);                           // runtime/main.c
+extern int (*ps5_main_hook)(int argc, char **argv, char **envp);   // ps5/native/app_crt.cpp
+
+// main, or the shader preparation in its place. A title starts without a command line, so main's --prepare-shaders mode
+// (tools/prepare_shaders.py) runs when the seed it reads, seed-answers.bin and seed-programs.bin, is in the data folder:
+// every seeded shader is translated through the translator xc2.ini names (the PC's, ps5/kit/xlate_server.ps1) under
+// this console's own cache keys, then each prepared variant's pipeline library is built once. seed-answers.bin is then
+// renamed to seed-answers.done, so the next start plays.
+static int title_main(int argc, char **argv, char **envp) {
+    (void)envp;
+    char answers[512], programs[512], done[512];
+    snprintf(answers, sizeof answers, "%sseed-answers.bin", ps5_data_dir());
+    snprintf(programs, sizeof programs, "%sseed-programs.bin", ps5_data_dir());
+    if (!plat_file_exists(answers) || !plat_file_exists(programs)) return main(argc, argv);
+    fprintf(stderr, "ps5: %s and %s found: preparing shaders instead of starting the game\n", answers, programs);
+    ps5_notify("XC2 Recomp: preparing shaders. Keep the PC's translator server running; the title closes when done");
+    char *args[] = {argc > 0 && argv && argv[0] ? argv[0] : (char *)"eboot.bin", (char *)"--prepare-shaders", NULL};
+    int rc = main(2, args);
+    snprintf(done, sizeof done, "%sseed-answers.done", ps5_data_dir());
+    if (!rc && rename(answers, done) == 0)
+        ps5_notify("XC2 Recomp: shaders prepared. Start the title again to play");
+    else
+        ps5_notify("XC2 Recomp: shader preparation failed. See logs/stderr.log");
+    fprintf(stderr, "ps5: shader preparation ended with status %d\n", rc);
+    return rc;
+}
+
 // After the other constructors (the default priority runs last): main is next.
 __attribute__((constructor)) static void ps5_title_constructed(void) {
+    ps5_main_hook = title_main;
     fprintf(stderr, "ps5: static constructors done; main is next\n");
 }
 

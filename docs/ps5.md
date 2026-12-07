@@ -85,6 +85,14 @@ and the GPU's answers, here `f64=1 sbuf=0 sg=64,32,32 gather=8`). For developmen
 (`xlate = tcp://<PC>:41020`, `xlate_id = <identity>`, both printed by the script). `ps5.c` makes a `tcp://` program a
 connection (`plat_child_start`). The answers are cached in `/data/XC2/shader-cache` like any translation.
 
+Translating during play stalls a draw for every new shader (about a second each over the network), so the shaders are
+prepared before play. `tools/prepare_shaders.py --no-run` writes the seed (the default variant of every shader in the
+player's RomFS and ExeFS, plus any rows of the shared list that name XC2 shaders); with `seed-answers.bin` and
+`seed-programs.bin` in `/data/XC2/`, the title runs main's `--prepare-shaders` mode instead of the game
+(`ps5_title.c` `title_main`, through `ps5_main_hook` in `app_crt.cpp`): every variant goes through the PC's translator
+server and is stored under the console's own keys, then `seed-answers.bin` becomes `seed-answers.done` and the next
+start plays. The PC's `xc2.exe` is not involved, so its version does not matter.
+
 - Same plan as the handoff: translate on the PC with `xlate` against the PS5 device's capabilities, ship the SPIR-V
   inside the player's title (one packed file: thousands of small files load slowly from `/data`), and keep a
   development-only TCP translation server (eow `port_platform_ps5.c`, `plat_child_*` over `tcp://`). The translation

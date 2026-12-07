@@ -21,6 +21,10 @@ extern "C"
     int atexit(Destructor callback);
     [[noreturn]] void exit(int status);
     int application_main(int argc, char **argv, char **envp) __asm__("main");
+    /* XC2: set by a constructor of the title (runtime/platform/ps5_title.c) to run
+     * in main's place, so a start without a command line can still choose one of
+     * main's modes; null in titles without one (the probes). */
+    int (*ps5_main_hook)(int argc, char **argv, char **envp) = nullptr;
 
     extern Initializer __preinit_array_start[] __attribute__((weak));
     extern Initializer __preinit_array_end[] __attribute__((weak));
@@ -80,7 +84,8 @@ _start(void *process_parameters, Destructor loader_teardown)
         (void)atexit(loader_teardown);
     (void)atexit(_fini);
     _init();
-    const int status = application_main(argc, argv, nullptr);
+    const int status = ps5_main_hook != nullptr ? ps5_main_hook(argc, argv, nullptr)
+                                                : application_main(argc, argv, nullptr);
     catchReturnFromMain(status);
     exit(status);
 }

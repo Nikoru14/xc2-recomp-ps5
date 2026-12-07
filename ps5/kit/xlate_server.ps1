@@ -10,7 +10,8 @@
 #   xlate_id = <the translator's identity>
 #
 # each translation the game needs goes to this PC, which runs `xc2_xlate --serve` for each connection, as the game's
-# Windows and Linux builds run it as a child process. The console keeps every answer in /data/XC2/shader-cache, so a
+# Windows and Linux builds run it as a child process; the shader's code comes along with each request and the
+# translated files go back with each answer. The console keeps every answer in /data/XC2/shader-cache, so a
 # shader is translated once. Windows asks once whether PowerShell may accept connections: allow it on private networks.
 # Stop with Ctrl+C.
 #
@@ -32,24 +33,44 @@ else { $id = (Get-FileHash $Translator -Algorithm SHA256).Hash.ToLower() }
 Add-Type -TypeDefinition @"
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
+// The console's side is runtime/platform/ps5.c (plat_child_*). Each request comes with the code file the translator
+// reads; it is written into a folder of this connection's own, the request's two paths are pointed there, and the
+// reply goes back with the .spv and .res.json the translator wrote:
+//   console -> PC:  "XC2X <request bytes> <code bytes>\n" request code
+//   PC -> console:  "XC2R <reply bytes> <spv bytes> <res bytes>\n" reply spv res
 public static class XlateRelay {
-    // Bytes one way until either end closes; flushed after every read, so a request line is never held back.
-    static void Pump(Stream from, Stream to, Action done) {
-        var buf = new byte[65536];
-        try {
-            int n;
-            while ((n = from.Read(buf, 0, buf.Length)) > 0) { to.Write(buf, 0, n); to.Flush(); }
-        } catch (Exception) { }
-        done();
+    static string ReadLine(Stream s) {
+        var b = new MemoryStream();
+        int c;
+        while ((c = s.ReadByte()) >= 0 && c != '\n') b.WriteByte((byte)c);
+        if (c < 0 && b.Length == 0) return null;
+        return Encoding.ASCII.GetString(b.ToArray());
     }
+
+    static byte[] ReadExact(Stream s, long n) {
+        var buf = new byte[n];
+        long got = 0;
+        while (got < n) {
+            int k = s.Read(buf, (int)got, (int)Math.Min(n - got, 1 << 20));
+            if (k <= 0) throw new IOException("the console closed the connection");
+            got += k;
+        }
+        return buf;
+    }
+
+    static byte[] FileOrEmpty(string path) { return path != null && File.Exists(path) ? File.ReadAllBytes(path) : new byte[0]; }
 
     static void Serve(TcpClient client, string exe, int number) {
         client.NoDelay = true;
+        string tmp = Path.Combine(Path.GetTempPath(), "xc2-xlate-ps5", number.ToString()).Replace('\\', '/');
+        Directory.CreateDirectory(tmp);
         var info = new ProcessStartInfo(exe, "--serve");
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
@@ -57,19 +78,59 @@ public static class XlateRelay {
         info.RedirectStandardOutput = true;
         info.RedirectStandardError = true;
         var p = Process.Start(info);
-        p.ErrorDataReceived += (s, e) => { };   // the translator's own messages: not the console's business
+        p.ErrorDataReceived += (s, e) => { };
         p.BeginErrorReadLine();
+        var tin = p.StandardInput.BaseStream;
+        var tout = new StreamReader(p.StandardOutput.BaseStream, new UTF8Encoding(false));
         var net = client.GetStream();
-        int open = 2;
-        Action done = () => {
-            if (Interlocked.Decrement(ref open) == 0) {
-                try { p.Kill(); } catch (Exception) { }
-                client.Close();
-                Console.WriteLine("connection " + number + " closed");
+        int done = 0, failed = 0;
+        try {
+            while (true) {
+                string head = ReadLine(net);
+                if (head == null) break;
+                string[] f = head.Split(' ');
+                if (f.Length != 3 || f[0] != "XC2X") throw new IOException("not a request: " + head);
+                string line = Encoding.UTF8.GetString(ReadExact(net, long.Parse(f[1])));
+                byte[] code = ReadExact(net, long.Parse(f[2]));
+                Match m = Regex.Match(line, "\"key\":\"([0-9a-fA-F]+)\"");
+                string spv = null, res = null, codePath = null;
+                if (m.Success) {
+                    string key = m.Groups[1].Value;
+                    if (code.Length > 0) {
+                        codePath = tmp + "/" + key + ".code";
+                        File.WriteAllBytes(codePath, code);
+                        line = Regex.Replace(line, "\"code\":\"[^\"]*\"", "\"code\":\"" + codePath + "\"");
+                    }
+                    line = Regex.Replace(line, "\"out\":\"[^\"]*\"", "\"out\":\"" + tmp + "\"");
+                    spv = tmp + "/" + key + ".spv";
+                    res = tmp + "/" + key + ".res.json";
+                }
+                byte[] lb = Encoding.UTF8.GetBytes(line + "\n");
+                tin.Write(lb, 0, lb.Length);
+                tin.Flush();
+                string reply = tout.ReadLine();
+                if (reply == null) throw new IOException("the translator stopped");
+                bool ok = reply.StartsWith("ok");
+                byte[] sb = ok ? FileOrEmpty(spv) : new byte[0], jb = ok ? FileOrEmpty(res) : new byte[0];
+                byte[] rb = Encoding.UTF8.GetBytes(reply);
+                byte[] hb = Encoding.ASCII.GetBytes("XC2R " + rb.Length + " " + sb.Length + " " + jb.Length + "\n");
+                net.Write(hb, 0, hb.Length);
+                net.Write(rb, 0, rb.Length);
+                net.Write(sb, 0, sb.Length);
+                net.Write(jb, 0, jb.Length);
+                net.Flush();
+                foreach (string t in new string[] { codePath, spv, res })
+                    if (t != null && File.Exists(t)) File.Delete(t);
+                if (ok) done++; else { failed++; Console.WriteLine("connection " + number + ": " + reply); }
+                if ((done + failed) % 25 == 0) Console.WriteLine("connection " + number + ": " + done + " translated, " + failed + " failed");
             }
-        };
-        new Thread(() => Pump(net, p.StandardInput.BaseStream, () => { try { p.StandardInput.Close(); } catch (Exception) { } done(); })) { IsBackground = true }.Start();
-        new Thread(() => Pump(p.StandardOutput.BaseStream, net, () => { try { client.Close(); } catch (Exception) { } done(); })) { IsBackground = true }.Start();
+        } catch (Exception e) {
+            Console.WriteLine("connection " + number + ": " + e.Message);
+        } finally {
+            try { p.Kill(); } catch (Exception) { }
+            client.Close();
+            Console.WriteLine("connection " + number + " closed (" + done + " translated, " + failed + " failed)");
+        }
     }
 
     public static void Run(string exe, int port) {

@@ -401,6 +401,8 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
 
 // ---- write watch
 
+static int in_flight(uint64_t p);   // kernel writes in flight, below
+
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     uint64_t a = down(addr, NP), e = up(addr + n, NP);
@@ -424,7 +426,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         if (written) {
             for (uint64_t g = p; g < p + NP; g += GP)
                 if (g >= addr && g < addr + n && *gp_of(g) >= PS_NONE) pages[got++] = g;
-            if (reset) {
+            if (reset && !in_flight(p)) {
                 // ARMING first: a write between now and the protection change is in what the caller reads next;
                 // one after it faults, sets DIRTY, and the switch to ARMED below then fails, keeping it reported
                 __atomic_store_n(w, W_ARMING, __ATOMIC_RELEASE);
@@ -461,6 +463,21 @@ static int disarm(uint64_t p) {
     return mprotect_n(p, NP, prot);
 }
 
+// Kernel writes in flight (ps5_mem_write_begin .. _end): the query below does not arm their pages, or a reset on
+// another thread (the renderer's, every submit) would make them read-only while the kernel copies into them, and the
+// copy would fail with EFAULT (the game's first boot stopped on a RomFS read refused that way).
+#define INFLIGHT 64
+static struct { volatile uint64_t lo, hi; } inflight[INFLIGHT];
+static PlatMutex inflight_lock = PLAT_MUTEX_INIT;
+
+static int in_flight(uint64_t p) {
+    for (int i = 0; i < INFLIGHT; i++) {
+        uint64_t lo = __atomic_load_n(&inflight[i].lo, __ATOMIC_ACQUIRE), hi = inflight[i].hi;
+        if (lo < p + NP && hi > p) return 1;
+    }
+    return 0;
+}
+
 void ps5_mem_will_write(uint64_t addr, uint64_t n) {
     for (uint64_t p = down(addr, NP); p < addr + n && p < LIMIT; p += NP) {
         Chunk *c = chunk_of(p);
@@ -470,6 +487,52 @@ void ps5_mem_will_write(uint64_t addr, uint64_t n) {
         }
         uint8_t s = c->np[(p % GIB) / NP];
         if ((s == W_ARMED || s == W_ARMING) && (c->uf[unit_ix(p)] & U_WATCH)) disarm(p);
+    }
+}
+
+// Registers [addr, addr + n) as a kernel write in flight and disarms its pages; the slot to pass to _end, -1 when the
+// table is full (the write then races the query, as before).
+int ps5_mem_write_begin(uint64_t addr, uint64_t n) {
+    int slot = -1;
+    plat_mutex_lock(&inflight_lock);
+    for (int i = 0; i < INFLIGHT && slot < 0; i++)
+        if (!inflight[i].lo) {
+            inflight[i].hi = addr + n;
+            __atomic_store_n(&inflight[i].lo, addr ? addr : 1, __ATOMIC_RELEASE);
+            slot = i;
+        }
+    plat_mutex_unlock(&inflight_lock);
+    ps5_mem_will_write(addr, n);
+    return slot;
+}
+
+void ps5_mem_write_end(int slot) {
+    if (slot >= 0) __atomic_store_n(&inflight[slot].lo, 0, __ATOMIC_RELEASE);
+}
+
+// Why the kernel refused to write into [addr, addr + n): each 16 KiB page's guest states, watch state, backing and
+// the kernel's own protection, into the log (at most 8 pages).
+void ps5_mem_describe(uint64_t addr, uint64_t n) {
+    int shown = 0;
+    for (uint64_t p = down(addr, NP); p < addr + n && shown < 8; p += NP) {
+        Chunk *c = chunk_of(p);
+        void *qs, *qe;
+        uint32_t prot = 0;
+        int32_t qrc = sceKernelQueryMemoryProtection((void *)(uintptr_t)p, &qs, &qe, &prot);
+        if (!c) {
+            fprintf(stderr, "platform:   page %#llx: not the guest's; kernel prot %#x (rc %#x)\n", (unsigned long long)p,
+                    prot, (unsigned)qrc);
+            shown++;
+            continue;
+        }
+        const uint8_t *g = &c->gp[(p % GIB) / GP];
+        int want = native_prot(p);
+        if (qrc == 0 && (int)prot == want && (prot & PS5_KERNEL_PROT_CPU_WRITE)) continue;   // a page that is fine
+        fprintf(stderr, "platform:   page %#llx: guest %d%d%d%d, watch %d, unit %s%s, want prot %#x, kernel prot %#x (rc %#x)\n",
+                (unsigned long long)p, g[0], g[1], g[2], g[3], c->np[(p % GIB) / NP],
+                c->phys[unit_ix(p)] >= 0 ? "backed" : "not backed", (c->uf[unit_ix(p)] & U_WATCH) ? ", watched" : "",
+                want, prot, (unsigned)qrc);
+        shown++;
     }
 }
 

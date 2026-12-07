@@ -33,7 +33,9 @@
 #include "ps5.h"
 
 void ps5_alt_stack(void);                                // ps5_mem.c
-void ps5_mem_will_write(uint64_t addr, uint64_t n);      // ps5_mem.c
+int ps5_mem_write_begin(uint64_t addr, uint64_t n);     // ps5_mem.c
+void ps5_mem_write_end(int slot);
+void ps5_mem_describe(uint64_t addr, uint64_t n);
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
 int sceKernelUsleep(unsigned int microseconds);
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
@@ -778,14 +780,23 @@ void plat_file_close(PlatFile *f) {
     if (f) close(fd_of(f));
 }
 
-// The kernel's write into an armed (write-watched) guest page fails with EFAULT instead of faulting: disarm the
-// buffer first, as a CPU write would.
+// The kernel's write into an armed (write-watched) guest page fails with EFAULT instead of faulting: the buffer is
+// disarmed first, as a CPU write would, and kept from being armed again until the read is done.
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
-    ps5_mem_will_write((uint64_t)(uintptr_t)buf, n);
+    int slot = ps5_mem_write_begin((uint64_t)(uintptr_t)buf, n);
     ssize_t k;
     do k = pread(fd_of(f), buf, n, (off_t)off);
     while (k < 0 && errno == EINTR);
-    return k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    int e = errno;
+    if (k < 0 && e == EFAULT) {
+        static volatile int32_t told;
+        if (plat_inc32(&told) <= 4) {
+            fprintf(stderr, "platform: the kernel could not write %u bytes into %p:\n", n, buf);
+            ps5_mem_describe((uint64_t)(uintptr_t)buf, n);
+        }
+    }
+    ps5_mem_write_end(slot);
+    return k >= 0 ? k : e == EFAULT ? -2 : -1;
 }
 
 int plat_file_id(PlatFile *f, PlatFileId *out) {
@@ -1146,16 +1157,29 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
 }
 
 // ---- child processes: a title cannot start one. A program named "tcp://HOST:PORT" (the shader translator's
-// XC2_XLATE, ps5/kit/xlate_server.ps1 on a PC) is a connection instead: the same byte streams in and out, so the
-// shader translator can run on a PC while the console plays (docs/ps5.md, "Shaders"). What it translates is cached
-// in the data folder's shader-cache like any translation.
+// XC2_XLATE; ps5/kit/xlate_server.ps1 on a PC) is a connection to a translator on another machine instead, so the
+// shader translator can run on a PC while the console plays (docs/ps5.md, "Shaders").
+//
+// The translator works on files: each request line names <cache>/<key>.code, which the runtime wrote, and the folder
+// it writes <key>.spv and <key>.res.json into (runtime/gfx_shader.c build_request), and its reply line says "ok" or
+// "fail". Over the connection, each request travels with its code file, and each reply with the two files it made:
+//   console -> PC:  "XC2X <request bytes> <code bytes>\n" request code
+//   PC -> console:  "XC2R <reply bytes> <spv bytes> <res bytes>\n" reply spv res
+// The console writes the files where a local translator would have, so the runtime sees no difference.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 
-struct PlatChild { int fd; };
+struct PlatChild {
+    int fd;
+    char *line;                  // the request line being written (plat_child_write gets it in pieces)
+    size_t line_len, line_cap;
+    char key[80], out[PLAT_PATH_MAX];   // the request in flight: where its answer goes
+    char *reply;                 // the reply line for plat_child_read, with its newline
+    size_t reply_len, reply_off;
+};
 
 static int remote_program(const char *exe) { return exe && !strncmp(exe, "tcp://", 6); }
 
@@ -1169,6 +1193,30 @@ static int remote_address(const char *exe, struct sockaddr_in *sa) {
     sa->sin_family = AF_INET;
     sa->sin_port = htons((uint16_t)atoi(colon + 1));
     return inet_pton(AF_INET, host, &sa->sin_addr) == 1 && sa->sin_port;
+}
+
+// The string value of "name": in a JSON line, into out (the runtime's paths and keys need no unescaping); 0 when absent.
+static int json_field(const char *line, const char *name, char *out, size_t cap) {
+    char pat[32];
+    snprintf(pat, sizeof pat, "\"%s\":\"", name);
+    const char *v = strstr(line, pat);
+    if (!v) return 0;
+    v += strlen(pat);
+    const char *end = strchr(v, '"');
+    if (!end || (size_t)(end - v) >= cap) return 0;
+    snprintf(out, cap, "%.*s", (int)(end - v), v);
+    return 1;
+}
+
+static int read_all(int fd, void *data, size_t n) {
+    uint8_t *p = data;
+    while (n) {
+        ssize_t k = read(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return 0;
+        p += k, n -= (size_t)k;
+    }
+    return 1;
 }
 
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
@@ -1186,14 +1234,14 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
         return NULL;
     }
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   // requests are lines: send each at once
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) {
         if (err) *err = (uint32_t)errno;
         fprintf(stderr, "platform: the translator at %s does not answer (errno %d)\n", exe, errno);
         close(fd);
         return NULL;
     }
-    PlatChild *c = malloc(sizeof *c);
+    PlatChild *c = calloc(1, sizeof *c);
     if (!c) {
         close(fd);
         return NULL;
@@ -1205,14 +1253,89 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
 void plat_child_stop(PlatChild *c) {
     if (!c) return;
     close(c->fd);
+    free(c->line);
+    free(c->reply);
     free(c);
 }
 
-int plat_child_write(PlatChild *c, const void *data, size_t n) { return write_all(c->fd, data, n); }
+// One whole request line: sent with its code file.
+static int send_request(PlatChild *c, const char *line, size_t len) {
+    char code_path[PLAT_PATH_MAX] = "";
+    uint8_t *code = NULL;
+    uint64_t code_len = 0;
+    c->key[0] = c->out[0] = 0;
+    if (json_field(line, "code", code_path, sizeof code_path)) {
+        code = plat_file_read(code_path, &code_len);
+        if (!code) code_len = 0;
+    }
+    json_field(line, "key", c->key, sizeof c->key);
+    json_field(line, "out", c->out, sizeof c->out);
+    char head[64];
+    int hn = snprintf(head, sizeof head, "XC2X %zu %llu\n", len, (unsigned long long)code_len);
+    int ok = write_all(c->fd, head, (size_t)hn) && write_all(c->fd, line, len) && (!code_len || write_all(c->fd, code, code_len));
+    free(code);
+    return ok;
+}
+
+int plat_child_write(PlatChild *c, const void *data, size_t n) {
+    if (c->line_len + n > c->line_cap) {
+        size_t cap = (c->line_len + n) * 2 + 4096;
+        char *p = realloc(c->line, cap);
+        if (!p) return 0;
+        c->line = p, c->line_cap = cap;
+    }
+    memcpy(c->line + c->line_len, data, n);
+    c->line_len += n;
+    char *nl;
+    while ((nl = memchr(c->line, '\n', c->line_len))) {
+        size_t len = (size_t)(nl - c->line);
+        *nl = 0;
+        if (!send_request(c, c->line, len)) return 0;
+        memmove(c->line, nl + 1, c->line_len - len - 1);
+        c->line_len -= len + 1;
+    }
+    return 1;
+}
+
+// The answer to the request in flight: its files written where the translator would have, its reply line kept.
+static int receive_reply(PlatChild *c) {
+    char head[96];
+    size_t h = 0;
+    while (h < sizeof head - 1) {
+        if (!read_all(c->fd, head + h, 1)) return 0;
+        if (head[h++] == '\n') break;
+    }
+    head[h] = 0;
+    unsigned long long rn = 0, sn = 0, jn = 0;
+    if (sscanf(head, "XC2R %llu %llu %llu", &rn, &sn, &jn) != 3 || rn > (1u << 20) || sn > (256u << 20) || jn > (64u << 20))
+        return 0;
+    uint8_t *buf = malloc(rn + sn + jn + 2);
+    if (!buf || !read_all(c->fd, buf, rn + sn + jn)) {
+        free(buf);
+        return 0;
+    }
+    if (c->key[0] && c->out[0]) {
+        char path[PLAT_PATH_MAX + 96];
+        if (sn) {
+            snprintf(path, sizeof path, "%s/%s.spv", c->out, c->key);
+            plat_file_write(path, buf + rn, sn);
+        }
+        if (jn) {
+            snprintf(path, sizeof path, "%s/%s.res.json", c->out, c->key);
+            plat_file_write(path, buf + rn + sn, jn);
+        }
+    }
+    free(c->reply);
+    c->reply = (char *)buf;   // the reply line stays at the front: the files after it are written already
+    c->reply[rn] = '\n';
+    c->reply_len = rn + 1, c->reply_off = 0;
+    return 1;
+}
 
 long plat_child_read(PlatChild *c, void *buf, size_t cap) {
-    ssize_t k;
-    do k = read(c->fd, buf, cap);
-    while (k < 0 && errno == EINTR);
-    return (long)k;
+    if (c->reply_off >= c->reply_len && !receive_reply(c)) return -1;
+    size_t n = c->reply_len - c->reply_off < cap ? c->reply_len - c->reply_off : cap;
+    memcpy(buf, c->reply + c->reply_off, n);
+    c->reply_off += n;
+    return (long)n;
 }

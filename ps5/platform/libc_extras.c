@@ -66,3 +66,23 @@ _Noreturn void __wrap__exit(int status) {
     (void)status;
     close_title();
 }
+
+// zstd's tracing hooks: the library declares them weak and calls them when they are defined. A weak reference no
+// module defines is an import the title converter refuses (ps5-native-tool: "no public SDK stub exports required
+// symbol ZSTD_trace_decompress_begin"). Defined here as zstd's "no tracing" answer: a begin returns 0, so no end is
+// called. ps5/kit/build_deps.sh also builds zstd with ZSTD_TRACE=0, which drops the references.
+struct ZSTD_CCtx_s;
+struct ZSTD_DCtx_s;
+struct ZSTD_CCtx_params_s;
+typedef unsigned long long ZSTD_TraceCtx;
+typedef struct ZSTD_Trace ZSTD_Trace;
+ZSTD_TraceCtx ZSTD_trace_compress_begin(struct ZSTD_CCtx_s const *cctx) {
+    (void)cctx;
+    return 0;
+}
+void ZSTD_trace_compress_end(ZSTD_TraceCtx ctx, ZSTD_Trace const *trace) { (void)ctx, (void)trace; }
+ZSTD_TraceCtx ZSTD_trace_decompress_begin(struct ZSTD_DCtx_s const *dctx) {
+    (void)dctx;
+    return 0;
+}
+void ZSTD_trace_decompress_end(ZSTD_TraceCtx ctx, ZSTD_Trace const *trace) { (void)ctx, (void)trace; }

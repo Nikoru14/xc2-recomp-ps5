@@ -68,8 +68,10 @@ cmake_ps5 "$work/opus" "$work/opus-build" -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD
 
 # ---- zstd
 fetch zstd https://github.com/facebook/zstd.git "$ZSTD_TAG"
+# ZSTD_TRACE=0: no weak references to tracing hooks, which a title cannot leave undefined
 cmake_ps5 "$work/zstd/build/cmake" "$work/zstd-build" -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_SHARED=OFF \
-    -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_TESTS=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF
+    -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_TESTS=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF \
+    -DCMAKE_C_FLAGS="-fno-omit-frame-pointer -DZSTD_TRACE=0"
 
 # ---- libvpx: VP9 decoding only, plain C (no nasm): generic-gnu with the SDK's compiler
 fetch libvpx https://github.com/webmproject/libvpx.git "$VPX_TAG"

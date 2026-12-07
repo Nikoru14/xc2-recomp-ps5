@@ -193,6 +193,15 @@ static void PS5_JoystickUpdate(SDL_Joystick *joystick)
     if (!pad_player((int)joystick->instance_id - 1, &pad) || (pad.held & PAD_INTERCEPTED)) {
         return;
     }
+    /* XC2: the first button changes go to stderr, so a log shows whether presses reach SDL */
+    static uint32_t last_held;
+    static int changes_logged;
+    if (pad.held != last_held && changes_logged < 20) {
+        changes_logged++;
+        SDL_Log("ps5 pad: player %d buttons %#x -> %#x", (int)joystick->instance_id - 1, (unsigned)last_held,
+                (unsigned)pad.held);
+    }
+    last_held = pad.held;
     for (int i = 0; i < PS5_BUTTONS; i++) {
         SDL_SendJoystickButton(timestamp, joystick, (Uint8)i, (pad.held & ps5_buttons[i]) != 0);
     }

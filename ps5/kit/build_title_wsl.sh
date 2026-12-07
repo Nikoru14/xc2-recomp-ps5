@@ -39,8 +39,11 @@ export LLVM_CONFIG=$work/toolchain/LLVM-22.1.8-Linux-X64/bin/llvm-config
 export PATH=$work/toolchain/venv/bin:$PATH
 
 echo "==> 2/5 SDL3, Opus, zstd and libvpx for the PS5 ($work/deps)"
-if [[ ! -f $work/deps/lib/libvpx.a ]]; then
+# Built again (each library only where it changed) when the console's SDL drivers, patches or this build changed
+deps_stamp=$(cat "$repo/ps5/kit/build_deps.sh" "$repo"/ps5/sdl/* "$repo"/ps5/platform/* "$repo"/ps5/patches/* | sha256sum | cut -c1-16)
+if [[ ! -f $work/deps/lib/libvpx.a || $(cat "$work/deps/.stamp" 2>/dev/null) != "$deps_stamp" ]]; then
     bash "$repo/ps5/kit/build_deps.sh" "$work/toolchain/PS5_Vulkan" "$work/deps"
+    echo "$deps_stamp" > "$work/deps/.stamp"
 fi
 
 echo "==> 3/5 Python for the lifter"

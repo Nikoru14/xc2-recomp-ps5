@@ -87,6 +87,9 @@ for name in "${shims[@]}"; do
     radv_link_flags+=("--defsym=$name=ps5dl_$name")
 done
 radv_link_flags+=(--version-script "$work/shims-local.map")
+# A title must not exit: the console shows CE-108255-1 (the PS2 ports' SIGSYS). exit, _Exit and _exit go to
+# ps5/platform/libc_extras.c, which asks the shell to close the title (runtime/dispatch.c rt_fatal ends in _Exit).
+radv_link_flags+=(--wrap=exit --wrap=_Exit --wrap=_exit)
 
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
     --version-script "$ps5/native/app-symbols.map" --exclude-libs=ALL \

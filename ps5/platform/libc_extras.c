@@ -1,11 +1,13 @@
 // XC2 Recomp for the PlayStation 5 - libc functions no module a title loads exports.
 //
 // The payload SDK's stubs name them, so a call links, but the import is null at run time and its first call jumps
-// to address 0 (ps5/tools/link-title.sh refuses such a link). RADV's disk cache calls these two.
+// to address 0 (ps5/tools/link-title.sh refuses such a link). RADV's disk cache calls these two. And the title's
+// exit, at the end.
 //
 // SPDX-License-Identifier: MIT
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
@@ -37,4 +39,30 @@ int mkstemp(char *tmpl) {
     }
     errno = EEXIST;
     return -1;
+}
+
+// exit, _Exit and _exit (ps5/tools/link-title.sh wraps them): a title that exits gets CE-108255-1. The shell closes it
+// instead, which takes a moment: wait for it here. stdio is flushed first so the logs are complete.
+int sceSystemServiceLoadExec(const char *path, const char *const *argv);
+int sceKernelUsleep(unsigned int microseconds);
+
+static _Noreturn void close_title(void) {
+    fflush(NULL);
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sceKernelUsleep(100000);
+}
+
+_Noreturn void __wrap_exit(int status) {
+    (void)status;
+    close_title();
+}
+
+_Noreturn void __wrap__Exit(int status) {
+    (void)status;
+    close_title();
+}
+
+_Noreturn void __wrap__exit(int status) {
+    (void)status;
+    close_title();
 }

@@ -28,8 +28,31 @@ $sudo apt-get update -q
 $sudo apt-get install -y -q git wget xz-utils unzip zip make cmake ninja-build pkg-config python3 python3-venv flex \
     bison rsync clang lld llvm glslang-tools llvm-18-dev libclang-18-dev libclang-cpp18-dev libclc-18-dev \
     libllvmspirvlib-18-dev llvm-spirv-18 libpolly-18-dev spirv-tools
-# mesa_clc wants SPIRV-Tools' pkg-config file: in spirv-tools on Ubuntu 24.04, split into a -dev package on newer ones
-pkg-config --exists SPIRV-Tools || $sudo apt-get install -y -q libspirv-tools-dev
+# mesa_clc wants SPIRV-Tools by its pkg-config name. Ubuntu 24.04's spirv-tools has SPIRV-Tools.pc; 26.04's does not
+# (no -dev package either): a .pc of our own, in the toolchain folder, names the library and headers it installs
+mkdir -p "$T/pkgconfig"
+export PKG_CONFIG_PATH=$T/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+if ! pkg-config --exists SPIRV-Tools; then
+    libdir=/usr/lib/x86_64-linux-gnu
+    if pkg-config --exists SPIRV-Tools-shared; then
+        printf 'Name: SPIRV-Tools\nDescription: SPIRV-Tools (alias)\nVersion: %s\nRequires: SPIRV-Tools-shared\n' \
+            "$(pkg-config --modversion SPIRV-Tools-shared)" > "$T/pkgconfig/SPIRV-Tools.pc"
+    else
+        lib=$(cd "$libdir" && ls libSPIRV-Tools.so libSPIRV-Tools-shared.so libSPIRV-Tools.a libSPIRV-Tools.so.* \
+              libSPIRV-Tools-shared.so.* 2>/dev/null | head -1 || true)
+        [[ -n $lib && -f /usr/include/spirv-tools/libspirv.h ]] ||
+            { echo "setup_toolchain.sh: SPIRV-Tools' library or headers not found (dpkg -L spirv-tools)" >&2; exit 1; }
+        case $lib in
+        *.so) flag=-l$(basename "$lib" .so | sed 's/^lib//') ;;
+        *.a) flag=-lSPIRV-Tools ;;
+        *) flag=$libdir/$lib ;;   # only a versioned file: link it by path
+        esac
+        printf 'Name: SPIRV-Tools\nDescription: SPIRV-Tools (local)\nVersion: %s\nCflags: -I/usr/include\nLibs: -L%s %s\n' \
+            "$(dpkg-query -W -f='${Version}' spirv-tools | cut -d- -f1 | sed 's/[^0-9.].*//')" "$libdir" "$flag" \
+            > "$T/pkgconfig/SPIRV-Tools.pc"
+    fi
+    echo "SPIRV-Tools: $(cat "$T/pkgconfig/SPIRV-Tools.pc" | tr '\n' ' ')"
+fi
 # Mesa's build wants a newer meson than Ubuntu's, and its Python modules: in a venv of the toolchain's own
 python3 -m venv "$T/venv"
 "$T/venv/bin/pip" install -q 'meson>=1.4' mako pyyaml packaging ply

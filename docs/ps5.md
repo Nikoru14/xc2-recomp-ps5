@@ -148,6 +148,17 @@ no longer public; nothing in the build needs it. Two things differ from PS5_Vulk
 
 `tools/rebuild-libc.sh` reproduces `libc.prx` with the release hash.
 
+Cloud sessions on the personal environment "xc2-recomp-ps5" get all of it in `/opt/ps5-toolchain` from the
+environment's setup script (about 8 minutes, 14 GB, once per fresh container). Building the probe there:
+
+```sh
+export LLVM_CONFIG=/opt/ps5-toolchain/LLVM-22.1.8-Linux-X64/bin/llvm-config
+cmake -S ps5/probe -B build/ps5-probe -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=/opt/ps5-toolchain/PS5_Vulkan/.deps/native/ps5-payload-sdk/toolchain/prospero.cmake \
+      -DXC2_PS5_VULKAN_DIR=/opt/ps5-toolchain/PS5_Vulkan -DXC2_PS5_BUILD_LABEL=XC2PS5-probe-<n>
+cmake --build build/ps5-probe
+```
+
 ## Title
 
 `PPSA94038` (the `04038` is from XC2's Switch title ID `0100E95004038000`), concept `94038`. The probe title uses

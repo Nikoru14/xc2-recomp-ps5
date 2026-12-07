@@ -412,17 +412,28 @@ void plat_fiber_free(PlatFiber *f) {
 static PlatScale tsc_ns;
 static uint64_t tsc_hz;
 
-__attribute__((constructor)) static void time_init(void) {
-    tsc_hz = sceKernelGetTscFrequency();
-    if (!tsc_hz) tsc_hz = 1000000000u;
-    tsc_ns = plat_scale(1000000000u, tsc_hz);
+// At the first constructor priority, and on demand: other constructors read the clock (main.c tick_scale_init divides
+// by plat_counter_hz), and constructors of one priority run in no fixed order. The first start of the runtime title
+// stopped on a division by zero there (XC2PS5-probe-4c).
+static void time_init(void) {
+    if (__atomic_load_n(&tsc_hz, __ATOMIC_ACQUIRE)) return;
+    uint64_t hz = sceKernelGetTscFrequency();
+    if (!hz) hz = 1000000000u;
+    tsc_ns = plat_scale(1000000000u, hz);
     start_tsc = __builtin_ia32_rdtsc();
     main_thread = pthread_self();
+    __atomic_store_n(&tsc_hz, hz, __ATOMIC_RELEASE);
 }
+
+__attribute__((constructor(101))) static void time_init_early(void) { time_init(); }
 
 uint64_t plat_now_ns(void) { return plat_scaled(tsc_ns, __builtin_ia32_rdtsc()); }
 uint64_t plat_counter(void) { return __builtin_ia32_rdtsc(); }
-uint64_t plat_counter_hz(void) { return tsc_hz; }
+
+uint64_t plat_counter_hz(void) {
+    time_init();
+    return tsc_hz;
+}
 void plat_timer_1ms(void) {}
 int plat_no_power_throttling(void) { return 0; }
 

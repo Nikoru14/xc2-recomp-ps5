@@ -1247,6 +1247,7 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
         return NULL;
     }
     c->fd = fd;
+    fprintf(stderr, "platform: connected to the translator at %s\n", exe);
     return c;
 }
 

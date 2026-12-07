@@ -473,7 +473,7 @@ static PlatMutex inflight_lock = PLAT_MUTEX_INIT;
 static int in_flight(uint64_t p) {
     for (int i = 0; i < INFLIGHT; i++) {
         uint64_t lo = __atomic_load_n(&inflight[i].lo, __ATOMIC_ACQUIRE), hi = inflight[i].hi;
-        if (lo < p + NP && hi > p) return 1;
+        if (lo && lo < p + NP && hi > p) return 1;   // lo 0: a free slot, whose hi is left from its last write
     }
     return 0;
 }

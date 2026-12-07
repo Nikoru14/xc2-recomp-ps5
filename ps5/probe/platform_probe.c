@@ -479,6 +479,13 @@ static int list_cb(const char *name, int kind, uint64_t size, void *ctx) {
 
 static void file_tests(void) {
     say("== files");
+    // A run before this one left its files: start from none
+    static const char *const old_files[] = {"a.txt", "b.txt", "c.txt", "d.bin", "e.log"};
+    for (size_t i = 0; i < sizeof old_files / sizeof *old_files; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "probe/files/%s", old_files[i]);
+        plat_file_delete(p);
+    }
     plat_file_mkdir_p("probe/files/sub");
     CHECK(plat_dir_exists("probe/files/sub"), "a relative mkdir_p lands under the data folder");
     CHECK(plat_file_write_atomic("probe/files/a.txt", "hello", 5), "write_atomic");
@@ -517,7 +524,7 @@ static void file_tests(void) {
     say("os version done");
     uint8_t r[100];
     int rnd = plat_random(r, sizeof r);
-    say("random done");
+    say("random done: %d (%02x%02x%02x%02x)", rnd, r[0], r[1], r[2], r[3]);
     float used, total, proc;
     plat_mem_info(&used, &total, &proc);
     say("memory info done");

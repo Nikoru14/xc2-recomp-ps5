@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/umtx.h>
 #include <time.h>
@@ -37,7 +38,6 @@ int sceKernelSendNotificationRequest(int device, void *request, size_t size, int
 int sceKernelUsleep(unsigned int microseconds);
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
 int sceSystemServiceParamGetInt(int id, int *value);
-int sceRandomGetRandomNumber(void *buf, size_t size);
 int pthread_getname_np(pthread_t thread, char *name, size_t len);   // libkernel exports it; the SDK headers lack it
 
 // ---- the title's folders and notifications
@@ -1042,11 +1042,22 @@ int plat_restart(const char *env_name, const char *env_value) {
     return 0;
 }
 
+// The kernel's generator (FreeBSD's kern.arandom, at most 256 bytes a call). sceRandomGetRandomNumber is not usable:
+// its module is not loaded for a title, and the first call jumped to nothing (XC2PS5-probe-3). Should the sysctl
+// refuse, the platform layer's generator (TSC-seeded, not cryptographic) keeps the runtime going, said once in the log.
+void ps5_arc4random_buf(void *buffer, size_t bytes);   // the payload SDK's platform layer
+
 int plat_random(void *out, size_t n) {
     uint8_t *p = out;
     while (n) {
-        size_t k = n < 64 ? n : 64;   // the console hands out at most 64 bytes a call
-        if (sceRandomGetRandomNumber(p, k)) return 0;
+        int mib[2] = {CTL_KERN, KERN_ARND};
+        size_t k = n < 256 ? n : 256;
+        if (sysctl(mib, 2, p, &k, NULL, 0) || !k) {
+            static int said;
+            if (!said++) fprintf(stderr, "platform: kern.arandom refused (%d); random bytes are not cryptographic\n", errno);
+            ps5_arc4random_buf(p, n);
+            return 1;
+        }
         p += k, n -= k;
     }
     return 1;

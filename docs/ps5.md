@@ -60,17 +60,15 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
   (`vk_require.h` `host_import`) should then be the default on PS5, not shadow storage. Our pools must be 16 KiB
   aligned for it.
 - **Write watch by protection** where it is still needed: mkw `prot_watch.c` (MIT, copyable). Measured costs: an
-  `mprotect` is ~44 us whatever its size, so batch runs of pages into one call; a page that faults two arm cycles in
+  `mprotect` is ~44 us whatever its size (29-33 us in probe-1), so batch runs of pages into one call; a page that faults two arm cycles in
   a row stays writable for a while (`MKW_PW_HOT`). The fault handler must not take locks the faulting code may hold
   (mkw `fault_guard.c`, run 25 hang).
 
 ### Threads and preemption
 
-- **Signals reach a PS5 thread only when it enters the kernel.** `pthread_kill` cannot interrupt a thread spinning in
-  lifted code, so `plat_intr_*` (kernel.c's asynchronous preemption) does not work: mkw returns 0 from
-  `plat_intr_stop`, eow keeps it off by default. Run with `XC2_ASYNC_PREEMPT=0` on PS5 and rely on spin-wait patches
-  (`tools/spin_waits.py`), as hwai does (677 of them). Check which of XC2's spin loops can spin on a virtual core the
-  owner needs.
+- mkw-pit-stop reports that signals reach a PS5 thread only when it enters the kernel and stubs `plat_intr_*`; eow keeps
+  asynchronous preemption off by default and hwai patches 677 spin waits. Probe-1 found the opposite on firmware 13.59
+  (below): keep XC2's preemption, and patch spin waits only where a measurement shows the need.
 - **CPU affinity:** a title gets CPUs 0-12 (mask `0x1fff`). The console's `pthread_[gs]etaffinity_np` refuse FreeBSD's
   32-byte `cpuset_t` with `ERANGE`; pass a 16-byte set (mkw `ps5_threads.c`). The console scheduler does not preempt
   a running thread for a woken higher-priority one, so never pin all spinning game threads onto every CPU.
@@ -91,6 +89,48 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
   `plat_lib_*` returns a sentinel for the Vulkan loader (eow `port_platform_ps5.c`).
 - ShadowMount+ keeps its own copy of `sce_sys` once a title is registered (`/user/app/<title>/sce_sys`).
 - Movies: eow decodes VP9 with libavcodec; we keep libvpx (needs a PS5 build, `--disable-asm` first).
+
+## Probe-1 results (console, firmware 13.59, 7/12/2026)
+
+`XC2PS5-probe-1`: 0 failures. What it settled:
+
+- **The fixed guest ranges are free and can be backed.** Before Vulkan starts, the module window, kernel region and
+  host-function window reserve at `0x7000000000`-`0x7020100000`, and a 64 KiB direct-memory unit maps at each base.
+  RADV's own allocations then went to `0x4000000000` upwards (eight 256 MiB ones at `0x4000000000`-`0x4080000000`),
+  nowhere near the guest. `FIRST_BASE` stays.
+- **The stack and heap block landed in RADV's 32-bit window.** mem_init's search from 4 GiB found
+  `0x240000000`-`0x3c0000000`, inside `0x200000000`-`0x300000000`, which is where the kernel puts a mapping given no
+  address (the title's own `mmap` came back at `0x20001c000`) and where RADV keeps its 32-bit addressable buffers.
+  The probe's Vulkan tests passed anyway, but they made no shader or descriptor buffer that needs the window, so this
+  must be fixed before the game runs: on the PS5 the block must be searched elsewhere. The alias region went to
+  `0x1000000000`-`0x2000000000`, the only free 64 GiB below the title heap (malloc returned `0x2000000640`). After
+  Vulkan, `0x400000000` and `0x800000000` were taken too. Free and well away from everything: the top of RADV's region,
+  `0x5000000000`-`0x7000000000`, which RADV fills from the bottom.
+- **Committing again does not zero.** A unit decommitted (re-reserved over and its direct memory released) and
+  committed again read its old bytes: the kernel handed back the same physical memory unzeroed. The guest expects
+  zeroes, so the PS5 commit must clear what it maps (or decommit must clear before releasing).
+- **Direct memory and page tables:** 12,288 MiB direct, 12,270 MiB free at start; 448 MiB flexible configured, 419
+  free. 5,376 MiB committed and touched in 18 ms. One CPU page-table unit per 2 MiB mapped (2,688 for 5.25 GiB), 16,384
+  in all, 16,360 free at start; RADV took ~80 units for the instance and device, ~170 for a 4K swapchain.
+- **Write watch by protection:** an `mprotect` costs 29 us for one 16 KiB page and 33 us for 64 MiB; a write fault
+  (fault, mark, `mprotect`, return) costs 36 us. The fault context is exact: `mc_err` bit 1 set for a write, `si_addr`
+  the byte written, `si_code` 2. GPU bits survive a CPU-only protection change (`0x31` armed). A `read(2)` into an
+  armed page fails with `EFAULT` and takes no fault, so pages must be unprotected before the kernel writes into them.
+- **Signals do reach a thread spinning in user code**, in 13 us (rip inside the spin loop), and a handler that rewrites
+  `mc_rip`/`mc_rsp` sends the thread there. So `plat_intr_*` and kernel.c's asynchronous preemption can work as on
+  Linux, unlike what mkw-pit-stop reported (an older firmware, or its profiler's `ITIMER_PROF` case). Yielding threads
+  took 38 us. Keep `XC2_ASYNC_PREEMPT` on and measure.
+- **Fibers:** linux.c's stack switch works unchanged, 25 ns a round trip, the fiber's stack aligned.
+- **Affinity:** mask `0x1fff`, every CPU 0-12 accepted one at a time with a 16-byte set; the 32-byte `cpuset_t` gives
+  `ERANGE`. 16 CPUs reported by `sysconf`. Main thread priority 700. TSC 1.596 GHz.
+- **Vulkan:** PlayStation 5 GPU (RADV NAVI21), Vulkan 1.4.354, Mesa 26.2.0, conformance 0.0.0.0 (XC2's device choice
+  does not look at it). `vk_require.h`: usable, nothing missing. Every optional extension the runtime uses is there
+  except `VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8`. No ASTC (the compute decoder is needed), BC yes.
+  `minImportedHostPointerAlignment` 16 KiB; importing 16 MiB of guest memory (memory type 5) and filling it on the GPU
+  gave the right bytes at the guest address on the CPU.
+- **Display:** modes 3840x2160, 2560x1440 and 1920x1080 at 59.94 Hz; FIFO only; formats 44 and 50 (B8G8R8A8 UNORM and
+  SRGB); 2-5 images; usage flags `0x9f`, including `TRANSFER_SRC`, so `runtime/gfx_present.c`'s swapchain usage works
+  as it is. 303 frames presented in 5 s at 4K, worst 16.8 ms.
 
 ## Toolchain (built in the cloud session)
 
@@ -120,18 +160,19 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
 
 ## Plan
 
-1. Probe title with no game code (`XC2PS5-probe-1`): reserve the guest ranges from `recomp/layout.py`,
-   `runtime/host.h` and `runtime/memory.c` before and after Vulkan device creation; back and free direct memory and
-   report page-table units; time `mprotect` and the fault path; check `pthread_kill` delivery into a spinning thread;
-   log the device's features against `runtime/vk_require.h`, the swapchain usage flags and external-memory-host
-   import of a guest range.
-2. `runtime/platform/ps5.c` (and `ps5_mem.c`), starting from `linux.c` plus mkw-pit-stop's PS5 files where they fit.
+1. ~~Probe title `XC2PS5-probe-1`~~ (done, results above).
+2. `runtime/platform/ps5.c` (and `ps5_mem.c`), starting from `linux.c` plus mkw-pit-stop's PS5 files where they fit:
+   guest memory in direct memory with zeroing on commit, the stack and heap block and alias region placed away from
+   RADV's window, the write watch by protection, `plat_intr_*` by signals as on Linux.
 3. `tools/build_game.py --target ps5`, third-party libraries for PS5, the kit.
 4. First boot.
 
 ## Open items
 
-- [ ] Can the title reserve `0x7000000000`+ and the kernel and host-function windows? Before or after RADV?
+- [x] Can the title reserve `0x7000000000`+ and the kernel and host-function windows? Yes, before RADV starts.
+- [x] Swapchain `supportedUsageFlags` on `VK_KHR_display`: `0x9f`, `TRANSFER_SRC` included.
+- [ ] Place the stack and heap block and the alias region on the PS5 away from RADV's 32-bit window and the kernel's
+      default mapping area (proposal: search from `0x5000000000`).
+- [ ] Zero guest memory on commit (direct memory comes back with old contents).
 - [ ] How many page-table units does XC2's guest use at peak?
-- [ ] Swapchain `supportedUsageFlags` on `VK_KHR_display` (XC2 asks for `TRANSFER_SRC`).
-- [ ] Which XC2 spin loops need patches once asynchronous preemption is off?
+- [ ] Measure asynchronous preemption under load in the real runtime.

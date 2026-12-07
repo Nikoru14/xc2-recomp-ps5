@@ -18,7 +18,8 @@ were taken from [ReiPan-PZ](https://github.com/Nikoru14/ReiPan-PZ)'s `ps5/native
 - `native/ps5-pie.ld`: linker layout. ReiPan's changes are kept: the `__eh_frame_*` markers the SDK's libunwind needs,
   and `.got` and `.got.plt` opening the RELRO segment, without which the console refuses the title (CE-107750-0).
   Changed here: the read-only data follows the code instead of starting at 128 MB (ReiPan's PS2-specific placement;
-  XC2's lifted code is larger than that).
+  XC2's lifted code is larger than that); `__xc2_image_start`/`__xc2_image_end` mark the image; the runtime's tables
+  (`xc2_ovr`, `xc2_obs`, `fnkey`) get output sections of their own inside RELRO with their bounds always defined.
 - `native/app-symbols.map`: every symbol local, because the title converter accepts no exports.
 
 ## From PS5_Dusklight, via ReiPan (MIT)
@@ -29,10 +30,21 @@ by griches and Mihawk, as ReiPan-PZ carries them:
 - `platform/shims.c`: answers for libc functions no module a title loads exports. Unchanged.
 - `tools/cc-init-array.sh`: compiles with an init array, so static initializers run in source order. Unchanged.
 - `tools/link-title.sh`: links the title with PS5_Vulkan's recipe. ReiPan's adaptation, with its comments reworded.
+- `sdl/SDL_ps5audio.c`, `sdl/SDL_ps5joystick.c`, `sdl/SDL_ps5video.c` (Zlib): SDL3's audio (AudioOut), controller
+  (scePad) and video (VideoOut, Vulkan `VK_KHR_display`) drivers, with ReiPan's additions (touch pad, gyro, the
+  Vulkan surface). Unchanged from ReiPan-PZ.
+- `patches/sdl.patch` (registers those drivers in SDL 3.4.12) and `patches/sdl-ps5-timer.patch` (SDL's counter on the
+  TSC): unchanged from ReiPan-PZ.
+- `platform/platform.c`, `platform/platform.h` (MIT, Mihawk): klog, the splash screen, the controllers and sound, which
+  the SDL drivers call. With ReiPan-PZ's changes (its log hand-off, touch pad and gyro readings, its own title exit).
+
+The ReiPan-PZ changes to these files are the same author's (Nikoru14) and are used here under the files' own licences.
 
 ## XC2 Recomp's own (MIT)
 
 - `platform/libc_extras.c`: `readlink` and `mkstemp`, which RADV calls and no console module exports.
+- `include/malloc.h`: `<malloc.h>` for code that includes it (the payload SDK's refuses to be included).
+- `kit/build_deps.sh`: builds SDL3 (with the drivers above), Opus, zstd and libvpx for the console.
 - `probe/`: the console probe title, with no game code.
 - `sce_sys/icon0.png`: our own placeholder icon, made with Pillow (no game art). `sce_sys/param.json.in` follows the
   layout of ReiPan's.

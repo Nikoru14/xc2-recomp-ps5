@@ -74,6 +74,26 @@ SECTIONS {
         KEEP(*(.fini_array .dtors))
         PROVIDE_HIDDEN(__fini_array_end = .);
     } : relro
+    /* XC2: the runtime's tables gathered from every object (runtime/host.h HOST_OVERRIDE and HOST_OBSERVER,
+     * runtime/fnhook.c's keys), with their bounds always defined: an empty table (a build without game code has
+     * no keys) would otherwise leave __start_ and __stop_ as weak imports, which the title converter refuses.
+     * Named .data.rel.ro.*: ps5-native-tool tells RELRO from data by the section name (sce_module_writer.cpp
+     * relro_section), and data inside RELRO leaves it no room for the process parameters. */
+    .data.rel.ro.xc2_ovr : {
+        PROVIDE_HIDDEN(__start_xc2_ovr = .);
+        KEEP(*(xc2_ovr))
+        PROVIDE_HIDDEN(__stop_xc2_ovr = .);
+    } : relro
+    .data.rel.ro.xc2_obs : {
+        PROVIDE_HIDDEN(__start_xc2_obs = .);
+        KEEP(*(xc2_obs))
+        PROVIDE_HIDDEN(__stop_xc2_obs = .);
+    } : relro
+    .data.rel.ro.fnkey : {
+        PROVIDE_HIDDEN(__start_fnkey = .);
+        KEEP(*(fnkey))
+        PROVIDE_HIDDEN(__stop_fnkey = .);
+    } : relro
 
     /* Kept only long enough for the converter to read and rewrite them. */
     .dynsym : { *(.dynsym) } : relro

@@ -85,6 +85,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mod_abi
+import ps5_build
 import romfs_index
 from build_shaders import stale as stale_shaders
 from check_content import GENERATED_MARKER
@@ -270,6 +271,8 @@ LIB_NAME = 'libxc2rt.a'   # --cpu v2: libxc2rt-v2.a (lib_name), so both levels' 
 
 
 def lib_name(level):
+    if PS5:
+        return 'libxc2rt-ps5.a'
     return LIB_NAME if level == 'v3' else f'libxc2rt-{level}.a'
 
 
@@ -277,6 +280,7 @@ AR = UCRT / 'llvm-ar.exe' if WIN else on_path('llvm-ar')
 WINDRES = UCRT / 'windres.exe'   # runtime/xc2.rc: the manifest of xc2.exe
 TOOLCHAIN_BIN = None   # llvm-mingw bin directory, set by main() for --toolchain
 DEPS = None            # the deps directory of an llvm-mingw build
+PS5 = None             # --target ps5: tools/ps5_build.py's Ps5 (the PS5 toolchain and libraries)
 
 
 def runtime_archiver():
@@ -418,8 +422,11 @@ RUNTIME = ROOT / 'runtime'   # --runtime: a copy of runtime/ lets a task build w
 
 def other_os(name):
     """A runtime file for another OS: Win32 ones (*_win.*, platform/win32.c, xc2.rc) off Windows, the SDL window's
-    (*_sdl.*) and platform/linux.c on Windows. The PS5 layer (platform/ps5*.c) is for the PS5 build only."""
+    (*_sdl.*) and platform/linux.c on Windows. The PS5 layer (platform/ps5*.c) is for the PS5 build only, which takes
+    the SDL files as Linux does and its own platform layer in place of linux.c."""
     stem = name.rsplit('.', 1)[0]
+    if PS5:
+        return stem.endswith('_win') or name in ('win32.c', 'linux.c', 'xc2.rc')
     if stem.startswith('ps5'):
         return True
     if WIN:
@@ -534,7 +541,7 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
         '# Written by tools/build_game.py; do not edit.',
         'ninja_required_version = 1.10',
         f'builddir = {ninja_path(out)}',
-        f'cc = {cmd_arg(CLANG.as_posix())}',
+        f'cc = {PS5.compiler() if PS5 else cmd_arg(CLANG.as_posix())}',
         f'genflags = {" ".join(GEN_FLAGS)} {inc}',
         f'rtflags = {" ".join(RT_FLAGS)} {rt_inc}',
         f'ldflags = {" ".join(LINK_FLAGS)}',
@@ -586,6 +593,8 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
             objs[mod].append(o)
     rt = []
     sources = runtime_sources(skip)
+    if PS5 and not runtime_lib:   # the title's entry point, libc answers, pad and sound layer, Vulkan dispatch
+        sources += PS5.extra_sources(out)
     if make_lib:
         sources = [p for p in sources if p.name not in INSTALL_SIDE]
     elif runtime_lib:
@@ -605,6 +614,8 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                          f'{ninja_path(RUNTIME / "xc2.ico")}')
         else:
             lines.append(f'build {ninja_path(o)}: {"cc_ffx" if src in ffx_sources else "cc_rt"} {ninja_path(src)}')
+            if PS5 and src.suffix == '.cpp':
+                lines.append(f'  cc = {PS5.compiler(cxx=True)}')
             if src.name == 'vk_ffx.cpp':
                 lines.append(f'  rtflags = $rtflags {ffx_inc}')
             if src.name in BASELINE_FILES:
@@ -619,15 +630,28 @@ def ninja_file(gen, out, mods, pool_depth, skip=(), prebuilt=False, runtime_lib=
                   'build objects: phony ' + ' '.join(ninja_path(o) for o in every), f'default {ninja_path(exe)}', '']
         return '\n'.join(lines), objs, exe
     rule = 'link'
-    if runtime_lib:
+    if PS5:
+        # PS5_Vulkan's link recipe (ps5/tools/link-title.sh); a prebuilt runtime library goes in whole, as below
+        rule = 'link_ps5'
+        lines += [''] + PS5.link_rule(out)
+        if runtime_lib:
+            lines += [f'build {ninja_path(out / EXE)}: link_ps5 ' + ' '.join(ninja_path(o) for o in every) +
+                      f' --whole-archive {ninja_path(runtime_lib)} --no-whole-archive | {ninja_path(runtime_lib)}',
+                      'build objects: phony ' + ' '.join(ninja_path(o) for o in every),
+                      f'default {ninja_path(out / EXE)}', '']
+            return '\n'.join(lines), objs, out / EXE
+    elif runtime_lib:
         # Whole archive: the runtime's weak defaults (nvn_procs.c, nvn_api_core.c, vk_sync.c) would otherwise satisfy
         # references before the linker pulls the members with the strong definitions, which would stay out of xc2.exe.
         rule = 'link_lib'
         lines += ['', 'rule link_lib',
                   f'  command = $cc $ldflags @$out.rsp -Wl,--whole-archive {cmd_path(runtime_lib)} -Wl,--no-whole-archive $libs -o $out',
                   '  rspfile = $out.rsp', '  rspfile_content = $in_newline', '  description = LINK $out']
+    implicit = [runtime_lib] if runtime_lib else []
+    if PS5:
+        implicit += PS5.link_inputs()
     lines += ['', f'build {ninja_path(exe)}: {rule} ' + ' '.join(ninja_path(o) for o in every) +
-              (f' | {ninja_path(runtime_lib)}' if runtime_lib else ''),
+              (' | ' + ' '.join(ninja_path(p) for p in implicit) if implicit else ''),
               'build objects: phony ' + ' '.join(ninja_path(o) for o in every), f'default {ninja_path(exe)}', '']
     return '\n'.join(lines), objs, exe
 
@@ -1228,10 +1252,29 @@ def main():
     pgo.add_argument('--no-pgo', action='store_true', help=f'do not use {DEFAULT_PGO.relative_to(ROOT).as_posix()}')
     ap.add_argument('--allow-stale-translator', action='store_true',
                     help='build although build/xlate does not match the sources (shaders may silently lose features)')
+    ap.add_argument('--target', choices=('host', 'ps5'), default='host',
+                    help='host (default): this machine\'s OS; ps5: a PS5 title (tools/ps5_build.py, docs/ps5.md)')
+    ap.add_argument('--ps5-vulkan', type=Path, help='--target ps5: the PS5_Vulkan checkout with its SDK and RADV built '
+                                                    f'(default {ps5_build.DEFAULT_TOOLCHAIN}/PS5_Vulkan)')
+    ap.add_argument('--ps5-deps', type=Path, help='--target ps5: the libraries ps5/kit/build_deps.sh built')
+    ap.add_argument('--ps5-label', default='XC2PS5-dev',
+                    help='--target ps5: the build\'s name in the start-up notification and the log')
     args = ap.parse_args()
+    global EXE, PS5, GEN_FLAGS, RT_FLAGS
+    if args.target == 'ps5':
+        if WIN:
+            sys.exit('build_game --target ps5: build on Linux or WSL2 (docs/ps5.md)')
+        if args.pgo_generate or args.pgo_use or args.toolchain or args.sysroot or args.cpu != 'v3':
+            sys.exit('build_game --target ps5: --pgo-*, --toolchain, --sysroot and --cpu do not apply')
+        PS5 = ps5_build.Ps5(args.ps5_vulkan, args.ps5_deps, args.ps5_label)
+        EXE = 'eboot.elf'
+        # ThinLTO with the SDK's linker is untried: per-file code for now
+        args.no_lto, args.no_pgo = True, True
+        GEN_FLAGS = GEN_FLAGS + PS5.flags()
+        RT_FLAGS = RT_FLAGS + PS5.rt_flags()
 
     gen = (args.gen or ROOT / 'generated' / args.version).resolve()
-    out = (args.out or ROOT / 'build' / args.version).resolve()
+    out = (args.out or ROOT / 'build' / (args.version + ('-ps5' if PS5 else ''))).resolve()
     extracted = ROOT / 'build' / 'extracted' / args.version
     paths = {'exefs': (args.exefs or extracted / 'exefs').resolve(),
              'romfs': (args.romfs or extracted / 'romfs').resolve(),
@@ -1253,6 +1296,9 @@ def main():
         f'Xenoblade Chronicles 2 {expected_json.get("display_version", "")}' + ('' if region is xc2_titles.DEFAULT
                                                                                else f' ({region.name})')
     global CLANG, AR, WINDRES, NINJA, TOOLCHAIN_BIN, DEPS
+    if PS5:
+        CLANG = PS5.sdk / 'bin' / 'prospero-clang'
+        AR = PS5.sdk / 'bin' / 'llvm-ar'
     if args.ninja:
         NINJA = args.ninja.resolve()
     elif not NINJA.is_file() and (ROOT / 'bin' / ('ninja' + ('.exe' if WIN else ''))).is_file():
@@ -1319,8 +1365,10 @@ def main():
         missing = [n for n in names if n not in hashes]
         if missing:
             sys.exit(f'{expected}: no exefs_sha256 for {missing}')
+        # A PS5 title finds the game's files on the console (ps5_build.DATA), not where this machine keeps them
+        baked = {k: Path(f'{ps5_build.DATA}/{k}') for k in paths} if PS5 else paths
         write_if_changed(out / 'modules.c',
-                         module_glue(layout, linked, hashes, paths, args.version, title_id, game_name,
+                         module_glue(layout, linked, hashes, baked, args.version, title_id, game_name,
                                      mod_base(gen, out)))
         if (paths['romfs'] / 'index.json').is_file():
             count, size, dt = romfs_index.write(paths['romfs'], out)
@@ -1334,9 +1382,10 @@ def main():
     if stale:
         sys.exit(f'{stale[0]}: its SPIR-V header no longer matches; run python tools/build_shaders.py')
     skip = {s for s in args.skip_runtime.split(',') if s}
-    if not args.make_runtime_lib:   # before the compile: this stops the build, and a library holds no translator
+    if not args.make_runtime_lib and not PS5:   # before the compile: this stops the build; a library and a PS5 title
+                                                # hold no translator (the PS5 reads the shader cache the PC prepared)
         check_translator(out, args.allow_stale_translator)
-    main_out = (ROOT / 'build' / args.version).resolve()
+    main_out = (ROOT / 'build' / (args.version + ('-ps5' if PS5 else ''))).resolve()
     pairs = None
     if args.make_runtime_lib:
         mods, linked, why = {}, [], ''
@@ -1344,6 +1393,8 @@ def main():
         why = '--full-build'
     elif args.toolchain:
         why = f'--toolchain {flag_path(args.toolchain)}'
+    elif PS5:
+        why = '' if out == main_out else '--target ps5'
     elif out == main_out:
         why = ''
     else:
@@ -1407,6 +1458,11 @@ def main():
         sys.exit(code)
     if args.make_runtime_lib:
         print(f'{below_root(exe)}: {mib(exe.stat().st_size)}')
+        return
+    if PS5:
+        PS5.stage(out, exe)
+        sections, image = elf_sections(exe)
+        print(f'{below_root(exe)}: file {mib(exe.stat().st_size)}, image {mib(image)}')
         return
     if not args.runtime_lib:   # the setup writes its own (installer/steps.py mod_command)
         mod_command(args.version, out)

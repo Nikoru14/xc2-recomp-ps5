@@ -911,7 +911,10 @@ int plat_temp_dir(char *out, size_t cap) {
     return snprintf(out, cap, "%s", dir) < (int)cap;
 }
 
-int plat_exe_path(char *out, size_t cap) { return snprintf(out, cap, "/app0/eboot.bin") < (int)cap; }
+// The title's own folder (/app0) is read-only, and the runtime keeps what it writes beside its executable (xc2.ini,
+// logs/, shader-cache/, crash reports) and reads what the build made for this install there (romfs-index.bin,
+// romfs-patches/, prompts/): the executable is reported in the data folder, where all of that lives.
+int plat_exe_path(char *out, size_t cap) { return snprintf(out, cap, "%seboot.bin", data_dir) < (int)cap; }
 
 size_t plat_getenv(const char *name, char *out, size_t cap) {
     const char *v = getenv(name);

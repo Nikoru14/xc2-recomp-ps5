@@ -640,3 +640,11 @@ int plat_mem_readable(uint64_t addr, uint64_t n) {
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;
 }
+
+// The title's heap (the payload SDK's, in direct memory) aligns as asked.
+void *plat_aligned_alloc(size_t size, size_t align) {
+    void *p = NULL;
+    return posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, size) ? NULL : p;
+}
+
+void plat_aligned_free(void *p) { free(p); }

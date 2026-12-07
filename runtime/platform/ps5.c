@@ -570,6 +570,8 @@ void plat_cond_broadcast(PlatCond *c) {
 
 // ---- files. A title has no working directory: relative paths are under the data folder.
 
+static int remote_program(const char *exe);   // child processes, below
+
 // path, made absolute against the data folder when it is relative, in buf.
 static const char *abs_path(const char *path, char *buf, size_t cap) {
     if (path[0] == '/') return path;
@@ -579,6 +581,7 @@ static const char *abs_path(const char *path, char *buf, size_t cap) {
 #define ABS(p) char p##_abs[PLAT_PATH_MAX]; p = abs_path(p, p##_abs, sizeof p##_abs)
 
 int plat_file_exists(const char *path) {
+    if (remote_program(path)) return 1;   // a translation server (plat_child_start) stands in for the program
     ABS(path);
     struct stat st;
     return !stat(path, &st) && !S_ISDIR(st.st_mode);
@@ -1142,23 +1145,74 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
     *resident = *private_bytes = proc > 0 ? (uint64_t)proc << 20 : 0;
 }
 
-// ---- child processes: a title cannot start one. The shader translator's answers come from the cache the PC
-// prepared (docs/ps5.md, "Shaders").
+// ---- child processes: a title cannot start one. A program named "tcp://HOST:PORT" (the shader translator's
+// XC2_XLATE, ps5/kit/xlate_server.ps1 on a PC) is a connection instead: the same byte streams in and out, so the
+// shader translator can run on a PC while the console plays (docs/ps5.md, "Shaders"). What it translates is cached
+// in the data folder's shader-cache like any translation.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
+struct PlatChild { int fd; };
+
+static int remote_program(const char *exe) { return exe && !strncmp(exe, "tcp://", 6); }
+
+// "tcp://HOST:PORT" into an address; 0 when it is not one.
+static int remote_address(const char *exe, struct sockaddr_in *sa) {
+    char host[64];
+    const char *colon = strrchr(exe + 6, ':');
+    if (!colon || (size_t)(colon - (exe + 6)) >= sizeof host) return 0;
+    snprintf(host, sizeof host, "%.*s", (int)(colon - (exe + 6)), exe + 6);
+    memset(sa, 0, sizeof *sa);
+    sa->sin_family = AF_INET;
+    sa->sin_port = htons((uint16_t)atoi(colon + 1));
+    return inet_pton(AF_INET, host, &sa->sin_addr) == 1 && sa->sin_port;
+}
 
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
-    (void)exe, (void)arg;
+    (void)arg;   // the server starts the translator with its own arguments
     if (err) *err = ENOSYS;
-    return NULL;
+    struct sockaddr_in sa;
+    if (!remote_program(exe)) return NULL;
+    if (!remote_address(exe, &sa)) {
+        if (err) *err = EINVAL;
+        return NULL;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err) *err = (uint32_t)errno;
+        return NULL;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   // requests are lines: send each at once
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) {
+        if (err) *err = (uint32_t)errno;
+        fprintf(stderr, "platform: the translator at %s does not answer (errno %d)\n", exe, errno);
+        close(fd);
+        return NULL;
+    }
+    PlatChild *c = malloc(sizeof *c);
+    if (!c) {
+        close(fd);
+        return NULL;
+    }
+    c->fd = fd;
+    return c;
 }
 
-void plat_child_stop(PlatChild *c) { (void)c; }
-
-int plat_child_write(PlatChild *c, const void *data, size_t n) {
-    (void)c, (void)data, (void)n;
-    return 0;
+void plat_child_stop(PlatChild *c) {
+    if (!c) return;
+    close(c->fd);
+    free(c);
 }
+
+int plat_child_write(PlatChild *c, const void *data, size_t n) { return write_all(c->fd, data, n); }
 
 long plat_child_read(PlatChild *c, void *buf, size_t cap) {
-    (void)c, (void)buf, (void)cap;
-    return -1;
+    ssize_t k;
+    do k = read(c->fd, buf, cap);
+    while (k < 0 && errno == EINTR);
+    return (long)k;
 }

@@ -78,6 +78,13 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
 
 ### Shaders
 
+First boot (XC2PS5-test-firstboot): the game runs to its title sequence with every draw skipped, because no shader can be
+translated on the console and the PC's shader cache does not fit it (the cache key mixes the translator's identity
+and the GPU's answers, here `f64=1 sbuf=0 sg=64,32,32 gather=8`). For development the translator runs on the PC:
+`ps5/kit/xlate_server.ps1` serves `xc2_xlate.exe --serve` over TCP, and the console's `xc2.ini` names it
+(`xlate = tcp://<PC>:41020`, `xlate_id = <identity>`, both printed by the script). `ps5.c` makes a `tcp://` program a
+connection (`plat_child_start`). The answers are cached in `/data/XC2/shader-cache` like any translation.
+
 - Same plan as the handoff: translate on the PC with `xlate` against the PS5 device's capabilities, ship the SPIR-V
   inside the player's title (one packed file: thousands of small files load slowly from `/data`), and keep a
   development-only TCP translation server (eow `port_platform_ps5.c`, `plat_child_*` over `tcp://`). The translation

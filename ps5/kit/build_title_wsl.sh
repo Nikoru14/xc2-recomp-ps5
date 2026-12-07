@@ -85,7 +85,11 @@ These folders hold the game built from your own files: keep them on your PC and 
      $install/prompts ->  /data/XC2/prompts (the button prompts the setup made)
    A profile/ folder with your saves can go to /data/XC2/profile. For the first boots, $install/shader-cache can go
    to /data/XC2/shader-cache: shaders missing from it are skipped on the console (it cannot translate them itself).
-4. Start "XC2 Recomp". The log is /data/XC2/logs/xc2.log; send it with /data/XC2/logs/stderr.log.
+4. Shaders: on the PC, run (in PowerShell, from this folder's parent):
+     powershell -ExecutionPolicy Bypass -File <the repository>/ps5/kit/xlate_server.ps1 -Translator xc2_xlate.exe
+   and put the two lines it prints into /data/XC2/xc2.ini. Keep it running while you play: the console sends it each
+   shader it has not seen yet.
+5. Start "XC2 Recomp". The log is /data/XC2/logs/xc2.log; send it with /data/XC2/logs/stderr.log.
 EOF
 echo
 echo "Done: $dest (see README.txt there). Symbols: $work/symbols/$label.elf"

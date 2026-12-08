@@ -339,7 +339,15 @@ All of these are off unless their file or key is there, and write into `/data/XC
   threads waited on most.
 - **Memory and CPU check:** an empty `/data/XC2/mem-check.txt` times, at start, sequential reads, dependent loads and
   an uncontended lock in the title heap, CPU-only direct memory and guest-style direct memory, plus a dependent
-  multiply-add chain and a thread-local access (`ps5_title.c` `mem_check`), into stderr.log.
+  multiply-add chain and a thread-local access (`ps5_title.c` `mem_check`), into stderr.log. It also walks 256 MiB of guest-style
+  memory one load per 16 KiB page, mapped with 64 KiB and with 2 MiB alignment (does the kernel give 2 MiB pages, and
+  does a write-watch protection change inside one keep working), and times a cache line's round trip between CPUs
+  0-1 (one core), 0-2 and 0-6 (one cluster) and 0-8, 0-12 and 2-10 (two clusters) (`layout_check`).
+- **Thread placement:** `cpu_layout = ccx` keeps the game's threads, the replay and the presentation threads on the
+  first CPU cluster (CPUs 0-7, one L3) and the background threads on the second (8-12); `cpu_layout = pin` also gives
+  the render, main and replay threads a core each (`ps5.c` `ps5_cpu_layout_frame`). With `ab = 20` the layout holds
+  in the B blocks of 20 s only, and xc2.log gets a `perf: frame` line every 60 presents for
+  `python3 tools/ab_summary.py xc2.log`. `one_per_core = ab` does the same for one thread per core.
 - **Hang reports:** after 30 s without a present the runtime writes one, the host threads' stacks first.
 - **Frame times:** `xc2.log` has a `frametime:` line a minute (mean, 1 % low, the five worst frames split into shader
   translation, pipeline build, texture upload, replay and fence or present wait) without any key.

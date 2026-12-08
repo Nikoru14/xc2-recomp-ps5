@@ -357,7 +357,14 @@ int rt_knob(const char *name, const char *def) {
 // render thread, the guest cores, the job workers) never share a core's execution units with another; "ab" switches
 // it with the A/B blocks. Off by default until measured here; Savage Wind Recomp
 // reported +4-10% from the same rule on an 8-core SMT CPU.
+#ifdef XC2_PS5
+void ps5_cpu_layout_frame(int b);   // runtime/platform/ps5.c: XC2_CPU_LAYOUT
+#endif
+
 static void cpu_placement(void) {
+#ifdef XC2_PS5
+    ps5_cpu_layout_frame(rt_ab());
+#endif
     static int mode = -1, applied = -1;
     static uint64_t all, one;
     if (mode < 0) {
@@ -401,7 +408,11 @@ void perf_present(uint64_t frame) {
         flight_frame(frame, now, d, &pf, counts);
     }
     callcap_frame(frame, d);
-    if (!(rt_trace & RT_TRACE_PERF)) {
+    // The 60-present window line also when an A/B test runs (XC2_AB), for tools/ab_summary.py without the cost of
+    // XC2_TRACE=perf's GPU timestamps
+    static int ab_on = -1;
+    if (ab_on < 0) ab_on = cfg_get("XC2_AB") && *cfg_get("XC2_AB");
+    if (!(rt_trace & RT_TRACE_PERF) && !ab_on) {
         memset(frame_ns, 0, sizeof frame_ns);
         memset(rep_frame_ns, 0, sizeof rep_frame_ns);
         for (int k = 0; k < PERF_SPAN_N; k++) __atomic_store_n(&span_ns[k], 0, __ATOMIC_RELAXED);

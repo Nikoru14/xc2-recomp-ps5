@@ -324,7 +324,10 @@ cluster (an A/B run in Torigoth Market) changed the frame time by 0.4 %, and one
 0.9 %: the kernel's placement is fine. Page size matters: one load per 16 KiB page over 256 MiB costs 31 ns with
 guest memory's 64 KiB alignment and 12 ns with 2 MiB alignment, where the kernel uses 2 MiB pages, and a write-watch
 protection change inside such a page works. `ps5_mem.c` `back_units` now backs the 2 MiB-aligned middle of each run
-with 2 MiB pages (`large_pages = 0` turns it off). The fault-ahead window that grows with the run took Torigoth
+with 2 MiB pages (`large_pages = 0` turns it off). In Torigoth Market 3.3 of 3.3 GiB of guest memory got 2 MiB pages and
+the game ran 45.9 and 46.7 fps (1 % low 32.8, 34.5) against 44.7 and 45.3 (33.6, 34.2) with `large_pages = 0`: about
+1 fps, inside the spread between runs, so the game's code is not held back by page walks the way the check is. Kept,
+as it costs nothing. The fault-ahead window that grows with the run took Torigoth
 Market's faults from 140-150k to 108-131k a minute and its protection changes from 257-296k to 210-254k.
 
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the

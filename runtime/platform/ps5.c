@@ -1,5 +1,5 @@
 // PS5 implementation of platform.h (memory, write watch and crashes are in ps5_mem.c). The console's kernel is FreeBSD's:
-// pthreads, signals with FreeBSD's machine context, _umtx_op in place of Linux's futex, POSIX files. What a title
+// pthreads, signals with FreeBSD's machine context, pthread-parked word waits in place of Linux's futex, POSIX files. What a title
 // cannot do: start processes (no child processes, no restart), load libraries (RADV is linked in), use /proc. The
 // clock is the TSC: a clock_gettime per call cost the PS2 ports ~15 ms a frame.
 //
@@ -538,23 +538,60 @@ void plat_sleep_ns(uint64_t ns) {
 void plat_wait_ns(uint64_t ns) { nap_ns(ns); }
 void plat_sleep_ms(uint32_t ms) { nap_ns((uint64_t)ms * 1000000u); }
 
-// ---- locks: linux.c's reader-writer word and sequence-number condition variable, on FreeBSD's _umtx_op (private
-// waits on a 32-bit word, which is what Linux's futex gives).
+// ---- locks: linux.c's reader-writer word and sequence-number condition variable, on waits for a 32-bit word to change
+// (what Linux's futex gives), here parked on pthread condition variables (word_wait).
 
 #define LK_W 0x80000000u
 #define LK_S 0x40000000u
 #define LK_R 0x3fffffffu
 #define LK_SPINS 64
 
-// Sleeps while *w == val, at most ns (0: no limit); 0 on timeout.
-static int word_wait(volatile uint32_t *w, uint32_t val, uint64_t ns) {
-    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
-    // A timespec of its size or less in uaddr2 is a relative timeout (FreeBSD's umtx_copyin_umtx_time)
-    int r = _umtx_op((void *)w, UMTX_OP_WAIT_UINT_PRIVATE, val, ns ? (void *)sizeof ts : NULL, ns ? &ts : NULL);
-    return !(r == -1 && errno == ETIMEDOUT);
+// Sleeps while *w == val, at most ns (0: no limit); 0 on timeout. Not _umtx_op: on the console its private waits lost
+// wakes (XC2PS5-test-wake logged hundreds a minute, recovered by the bounded sleeps below), so a waiter parks on a
+// pthread condition variable of a bucket chosen by the word's address. It looks at the word under the bucket's mutex,
+// and a waker takes that mutex after changing the word, so no wake falls between the look and the sleep. A waker wakes
+// the whole bucket: the others find their words unchanged and sleep again.
+#define PARK_N 64
+static struct { pthread_mutex_t m; pthread_cond_t c; } park[PARK_N];
+static pthread_once_t park_once = PTHREAD_ONCE_INIT;
+
+static void park_init(void) {
+    for (int i = 0; i < PARK_N; i++) {
+        pthread_mutex_init(&park[i].m, NULL);
+        pthread_cond_init(&park[i].c, NULL);
+    }
 }
 
-static void word_wake(volatile uint32_t *w, int n) { _umtx_op((void *)w, UMTX_OP_WAKE_PRIVATE, (u_long)n, NULL, NULL); }
+static inline int park_of(volatile uint32_t *w) { return (int)(((uintptr_t)w >> 4) * 0x9E3779B1u >> 26) & (PARK_N - 1); }
+
+static int word_wait(volatile uint32_t *w, uint32_t val, uint64_t ns) {
+    pthread_once(&park_once, park_init);
+    int b = park_of(w), woken = 1;
+    pthread_mutex_lock(&park[b].m);
+    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) == val) {
+        if (!ns) {
+            pthread_cond_wait(&park[b].c, &park[b].m);
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t t = (uint64_t)ts.tv_nsec + ns % 1000000000u;
+            ts.tv_sec += (time_t)(ns / 1000000000u + t / 1000000000u);
+            ts.tv_nsec = (long)(t % 1000000000u);
+            woken = pthread_cond_timedwait(&park[b].c, &park[b].m, &ts) != ETIMEDOUT;
+        }
+    }
+    pthread_mutex_unlock(&park[b].m);
+    return woken;
+}
+
+static void word_wake(volatile uint32_t *w, int n) {
+    (void)n;   // a bucket holds the waiters of other words too: all of them wake and look again
+    pthread_once(&park_once, park_init);
+    int b = park_of(w);
+    pthread_mutex_lock(&park[b].m);
+    pthread_cond_broadcast(&park[b].c);
+    pthread_mutex_unlock(&park[b].m);
+}
 
 // The waits of the locks and condition variables below never sleep unbounded: each sleeps at most BOUNDED_NS and is
 // then taken as woken (the callers look at the word again, as after any wake). XC2PS5-test-hang's hang report found the

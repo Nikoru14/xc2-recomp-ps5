@@ -293,10 +293,26 @@ nothing and got stuck loading a save; `memory = import` is slower (above).
 
 Where the time goes now (Torigoth, 52 fps, about 19 ms a frame): the render thread runs 50-63 % of the time (12 % of
 it in protection changes), the replay thread 53 % (two thirds of that in per-draw setup, `prepare_draw_once`; the
-overlay's "GPU frame prep" is 16-17 ms), the main thread 67-75 % (mostly the job wait), the GPU about 7 ms. No thread
-is saturated: the frame is the chain of main, render and replay handing over to each other. Next candidates: the
-remaining protection changes, the replay's per-draw work (RADV allocates in `CmdBindVertexBuffers2`), and how the three
-threads overlap.
+overlay's "GPU frame prep" is 16-20 ms), the main thread 67-75 % (mostly the job wait), the GPU about 7 ms. In fights
+(Gormott, Uraya; 45-52 fps, 1 % low 31-34) the render thread is the limit: 79-83 % running, 9-12 % in host calls,
+7-10 % waiting. Of its time about 60-65 % is the game's own render code, about 11 % protection changes and about 8 %
+the submit (`vk_be_submit`, the snapshot of the frame's data).
+
+Tried after that, measured, and not taken:
+
+- Arming runs that go on over pages already armed (`ps5_mem.c` `plat_mem_written`): kept, as it is harmless, but the
+  pages per protection change stayed at 2.7-3; what splits the runs is the pages kept writable as hot.
+- `frame_bound = 0` (the game may run more than a present ahead of the replay): 46-53 fps against 48-57, and a pool's
+  mirror went to host memory twice.
+- ThinLTO over the generated code (`build_game.py --ps5-lto`, `XC2_PS5_LTO=1` for `build_title_wsl.sh`): links with
+  the SDK's lld and runs, 48-54 fps against 48-55; off by default.
+- Splitting the replay over two threads: not started, as the replay thread waits 38 % of the time even in fights. It
+  becomes worth it only when a profile shows the replay thread running nearly all the time.
+
+So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
+pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an
+Argentum run, with 45-75 ms frames after it), and the first-time shader pauses (each new area; reading 10,357 small
+shader files takes 8-12 s at start).
 
 ## Diagnostics
 
@@ -356,7 +372,8 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
 - [ ] The local time zone: the title's `localtime_r` gave UTC (probe-2, `tz west 0`).
 - [x] Freezes and stalls (lost wakes, log writes, kernel reads into watched pages): fixed, see "Performance on the
       console".
-- [ ] 60 fps in towns: 48-56 now.
+- [ ] 60 fps in towns: 48-56 now, 45-52 in fights; the render thread (game code) is the limit.
+- [ ] Pauses when the device-local budget fills and pools fall back to host memory.
 - [ ] Reading 9,531 shader use masks takes 8-12 s on a background thread at start (small files on `/data`); pack them.
 - [ ] Rumble: the pad driver opens rumble mode 0; check it is felt.
 - [ ] Probe-2 stopped logging after "== the rest" (flexible memory was exhausted by then); probe-3 repeats it.

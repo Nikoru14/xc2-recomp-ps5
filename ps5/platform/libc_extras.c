@@ -86,3 +86,83 @@ ZSTD_TraceCtx ZSTD_trace_decompress_begin(struct ZSTD_DCtx_s const *dctx) {
     return 0;
 }
 void ZSTD_trace_decompress_end(ZSTD_TraceCtx ctx, ZSTD_Trace const *trace) { (void)ctx, (void)trace; }
+
+// ---- _umtx_op's word waits, for RADV (link-title.sh links with --wrap=_umtx_op). Mesa's util/futex.c waits on a
+// 32-bit word with UMTX_OP_WAIT_UINT and wakes with UMTX_OP_WAKE. The runtime's own word waits lost wakes on the console
+// when they went through _umtx_op (runtime/platform/ps5.c word_wait), and RADV's pipeline builds stalled for seconds in
+// the same runs, so these two pairs park on pthread condition variables instead, as the runtime's do now: a waiter looks
+// at its word under the mutex of a bucket chosen by the word's address, and a waker takes that mutex after the change.
+// A sleep lasts at most 50 ms and then ends as a spurious wake, which a futex's callers allow. Every other operation
+// goes to the kernel.
+#include <pthread.h>
+#include <sys/umtx.h>
+#include <time.h>
+
+int __real__umtx_op(void *obj, int op, u_long val, void *uaddr, void *uaddr2);
+
+#define UPARK_N 64
+#define UPARK_MAX_NS 50000000ull
+static struct { pthread_mutex_t m; pthread_cond_t c; } upark[UPARK_N];
+static pthread_once_t upark_once = PTHREAD_ONCE_INIT;
+
+static void upark_init(void) {
+    for (int i = 0; i < UPARK_N; i++) {
+        pthread_mutex_init(&upark[i].m, NULL);
+        pthread_cond_init(&upark[i].c, NULL);
+    }
+}
+
+static int upark_of(const void *w) { return (int)(((uintptr_t)w >> 4) * 0x9E3779B1u >> 26) & (UPARK_N - 1); }
+
+static uint64_t now_ns(clockid_t clock) {
+    struct timespec ts;
+    clock_gettime(clock, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// How long a wait may sleep, from _umtx_op's timeout arguments: a struct _umtx_time (relative, or absolute on its
+// clock) or a relative struct timespec, uaddr giving its size; UINT64_MAX without one.
+static uint64_t wait_limit(void *uaddr, void *uaddr2) {
+    if (!uaddr2) return UINT64_MAX;
+    if ((uintptr_t)uaddr > sizeof(struct timespec)) {
+        const struct _umtx_time *t = uaddr2;
+        uint64_t at = (uint64_t)t->_timeout.tv_sec * 1000000000ull + (uint64_t)t->_timeout.tv_nsec;
+        if (!(t->_flags & UMTX_ABSTIME)) return at;
+        uint64_t now = now_ns((clockid_t)t->_clockid);
+        return at > now ? at - now : 0;
+    }
+    const struct timespec *ts = uaddr2;
+    return (uint64_t)ts->tv_sec * 1000000000ull + (uint64_t)ts->tv_nsec;
+}
+
+int __wrap__umtx_op(void *obj, int op, u_long val, void *uaddr, void *uaddr2) {
+    if (op == UMTX_OP_WAKE || op == UMTX_OP_WAKE_PRIVATE) {
+        pthread_once(&upark_once, upark_init);
+        int b = upark_of(obj);
+        pthread_mutex_lock(&upark[b].m);
+        pthread_cond_broadcast(&upark[b].c);
+        pthread_mutex_unlock(&upark[b].m);
+        return 0;
+    }
+    if (op != UMTX_OP_WAIT_UINT && op != UMTX_OP_WAIT_UINT_PRIVATE) return __real__umtx_op(obj, op, val, uaddr, uaddr2);
+    uint64_t limit = wait_limit(uaddr, uaddr2);
+    if (!limit) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    pthread_once(&upark_once, upark_init);
+    int b = upark_of(obj), timed_out = 0;
+    pthread_mutex_lock(&upark[b].m);
+    if (__atomic_load_n((volatile uint32_t *)obj, __ATOMIC_ACQUIRE) == (uint32_t)val) {
+        uint64_t sleep = limit < UPARK_MAX_NS ? limit : UPARK_MAX_NS;
+        uint64_t at = now_ns(CLOCK_REALTIME) + sleep;
+        struct timespec ts = {(time_t)(at / 1000000000ull), (long)(at % 1000000000ull)};
+        timed_out = pthread_cond_timedwait(&upark[b].c, &upark[b].m, &ts) == ETIMEDOUT && sleep == limit;
+    }
+    pthread_mutex_unlock(&upark[b].m);
+    if (timed_out) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return 0;
+}

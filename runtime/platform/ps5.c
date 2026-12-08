@@ -233,6 +233,81 @@ uint32_t plat_thread_id(void) {
     return tid;
 }
 
+// ---- host stacks for a hang report (crash.c crash_hang_report): each live thread of ours, in turn, runs a signal
+// handler that records where it is and follows its frame pointers (every title object is built with them) while they
+// stay inside the thread's own stack, so a frame of a system library without them ends the walk instead of misleading
+// it. The Windows build unwinds suspended threads (kernel.c dump_host_stack); a title cannot suspend a thread, and the
+// guest thread list alone does not show where the renderer's own threads wait.
+#define STACK_SIG SIGUSR2
+#define STACK_FRAMES 16
+
+static struct {
+    uint64_t lo, hi;                       // the target's stack, set before the signal
+    uint64_t pc[STACK_FRAMES];
+    volatile int32_t n, done;
+} stack_snap;
+
+static void stack_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig, (void)si;
+    ucontext_t *u = uc;
+    int n = 0;
+    stack_snap.pc[n++] = (uint64_t)u->uc_mcontext.mc_rip;
+    uint64_t fp = (uint64_t)u->uc_mcontext.mc_rbp;
+    while (n < STACK_FRAMES && !(fp & 7) && fp >= stack_snap.lo && fp + 16 <= stack_snap.hi) {
+        uint64_t next = ((const uint64_t *)(uintptr_t)fp)[0], ret = ((const uint64_t *)(uintptr_t)fp)[1];
+        if (!ret) break;
+        stack_snap.pc[n++] = ret;
+        if (next <= fp) break;
+        fp = next;
+    }
+    stack_snap.n = n;
+    __atomic_store_n(&stack_snap.done, 1, __ATOMIC_RELEASE);
+}
+
+void ps5_host_stacks(void (*out)(void *ctx, const char *line), void *ctx) {
+    static int installed;
+    if (!installed) {
+        struct sigaction sa = {.sa_sigaction = stack_handler, .sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK};
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(STACK_SIG, &sa, NULL)) {
+            out(ctx, "no host stacks: the signal handler could not be installed");
+            return;
+        }
+        installed = 1;
+    }
+    uint64_t base = (uint64_t)plat_exe_base();
+    char line[640];
+    // No lock: a hung thread may hold live_lock's neighbours, and the list only grows at its head (a thread joined
+    // meanwhile is a risk a hang report takes)
+    for (PlatThread *t = __atomic_load_n(&live, __ATOMIC_ACQUIRE); t; t = t->next) {
+        if (pthread_equal(t->t, pthread_self())) continue;
+        stack_snap.lo = (uint64_t)(uintptr_t)t->stack;
+        stack_snap.hi = t->stack ? stack_snap.lo + t->stack_total : 0;
+        stack_snap.n = 0;
+        __atomic_store_n(&stack_snap.done, 0, __ATOMIC_RELEASE);
+        int k = snprintf(line, sizeof line, "%s:", t->name[0] ? t->name : "(unnamed)");
+        if (pthread_kill(t->t, STACK_SIG)) {
+            snprintf(line + k, sizeof line - (size_t)k, " not signalled");
+            out(ctx, line);
+            continue;
+        }
+        uint64_t end = plat_now_ns() + 100000000ull;   // 100 ms: a thread in the kernel takes the signal when it returns
+        while (!__atomic_load_n(&stack_snap.done, __ATOMIC_ACQUIRE) && plat_now_ns() < end) plat_sleep_ms(1);
+        if (!__atomic_load_n(&stack_snap.done, __ATOMIC_ACQUIRE)) {
+            snprintf(line + k, sizeof line - (size_t)k, " did not answer in 100 ms");
+            out(ctx, line);
+            __atomic_store_n(&stack_snap.done, 1, __ATOMIC_RELEASE);   // a late answer writes into a finished entry
+            continue;
+        }
+        for (int i = 0; i < stack_snap.n && k < (int)sizeof line - 32; i++) {
+            uint64_t a = stack_snap.pc[i];
+            k += a >= base && a - base < (1ull << 32) ? snprintf(line + k, sizeof line - (size_t)k, " +%#llx", (unsigned long long)(a - base))
+                                                      : snprintf(line + k, sizeof line - (size_t)k, " %#llx", (unsigned long long)a);
+        }
+        out(ctx, line);
+    }
+}
+
 // ---- thread interruption: linux.c's signal handshake, with FreeBSD's machine context. SIGUSR1 is the signal the
 // console probe measured.
 

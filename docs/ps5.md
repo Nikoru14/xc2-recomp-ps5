@@ -333,10 +333,9 @@ Market's faults from 140-150k to 108-131k a minute and its protection changes fr
 Tried and dropped: `-mtune=znver2` on every PS5 compile (instruction scheduling for the console's Zen 2 cores). The
 code changed, but Torigoth Market ran 42.3 and 43.1 fps (1 % low 32.0, 33.1; 599 and 522 frames over 25 ms) against
 45.9 and 46.7 (32.8, 34.5; 313 and 250) without it. Also dropped: a page hot after one fault instead of two and a
-fault-ahead window of
-63 pages. In an A/B run in Torigoth Market it took faults from 110-130k to 75-93k a minute but kept 1.0-1.3M pages
-writable instead of 0.8-1.0M, and the copies cost more than the faults saved: 38.3 fps against 42.5 (+10.9 % frame
-time, replay +22.8 %). A protection change costs 28.5 us in CPU-only direct memory and in CPU+GPU direct memory alike
+fault-ahead window of 63 pages. In an A/B run in Torigoth Market it took faults from 110-130k to 75-93k a minute but
+kept 1.0-1.3M pages writable instead of 0.8-1.0M, and the copies cost more than the faults saved: 38.3 fps against
+42.5 (+10.9 % frame time, replay +22.8 %). A protection change costs 28.5 us in CPU-only direct memory and in CPU+GPU direct memory alike
 (`mem-check.txt`), so the GPU mapping is not what makes it slow.
 
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the

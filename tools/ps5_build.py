@@ -77,9 +77,10 @@ class Ps5:
         return f'sh {(PS5 / "tools" / "cc-init-array.sh").as_posix()} {driver.as_posix()}'
 
     def flags(self):
-        """Flags for every compile: frame pointers (the crash report walks them), the libraries' headers, RADV's
-        Vulkan headers, and ps5/include (headers the SDK refuses, such as <malloc.h>, made to work)."""
-        return ['-fno-omit-frame-pointer', f'-I{(PS5 / "include").as_posix()}', f'-I{(self.deps / "include").as_posix()}',
+        """Flags for every compile: frame pointers (the crash report walks them), instruction scheduling for the
+        console's Zen 2 cores (-mtune only: the instruction set stays the build's -march level), the libraries'
+        headers, RADV's Vulkan headers, and ps5/include (headers the SDK refuses, such as <malloc.h>, made to work)."""
+        return ['-fno-omit-frame-pointer', '-mtune=znver2', f'-I{(PS5 / "include").as_posix()}', f'-I{(self.deps / "include").as_posix()}',
                 f'-I{(self.radv / "include").as_posix()}', '-DXC2_PS5=1']
 
     def rt_flags(self):

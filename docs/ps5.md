@@ -330,6 +330,12 @@ the game ran 45.9 and 46.7 fps (1 % low 32.8, 34.5) against 44.7 and 45.3 (33.6,
 as it costs nothing. The fault-ahead window that grows with the run took Torigoth
 Market's faults from 140-150k to 108-131k a minute and its protection changes from 257-296k to 210-254k.
 
+Next, in one build: every PS5 compile has `-mtune=znver2` (instruction scheduling for the console's Zen 2 cores; the
+instruction set stays at the `-march` level), and `ww_eager = 1` (or `ab`, with `ab = 20`) makes a page hot after one
+fault instead of two and lets the fault-ahead window grow to 63 pages: fewer faults and protection changes for more
+pages copied. `mem-check.txt` also times a protection change in CPU-only and in CPU+GPU direct memory, to see whether
+the GPU mapping is what makes one cost ~30 us.
+
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
 pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an
 Argentum run, with 45-75 ms frames after it), and the first-time shader pauses (each new area; reading 10,357 small

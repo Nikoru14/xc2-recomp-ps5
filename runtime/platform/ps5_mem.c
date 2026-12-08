@@ -34,6 +34,7 @@
 #include <ps5platform/kernel.h>
 
 #include "cfg.h"
+#include "host.h"
 #include "platform.h"
 #include "ps5.h"
 
@@ -464,6 +465,19 @@ static int in_flight(uint64_t p);   // kernel writes in flight, below
 #define HOT_QUERIES 13
 #define HOT_LEVELS 4   // a page that becomes hot again right away keeps 13, 26, 52, then 104 and 208 queries
 static volatile uint64_t n_hot_kept;
+
+// XC2_WW_EAGER (ww_eager in xc2.ini: 0, 1 or ab): a page becomes hot after one fault instead of HOT_AFTER, and the
+// fault-ahead window grows to AHEAD_MAX_EAGER pages. Fewer faults and protection changes for more pages copied while
+// they stay writable; which costs less in play is what an A/B run (ab = 20, ww_eager = ab) measures. ww_eager_now is
+// what plat_mem_written last decided, for the fault handler, which may not call into the config.
+static volatile int ww_eager_now;
+static int ww_eager(void) {
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("WW_EAGER", "0");
+    int on = RT_KNOB_ON(mode);
+    __atomic_store_n(&ww_eager_now, on, __ATOMIC_RELAXED);
+    return on;
+}
 static volatile uint64_t n_ahead;   // pages disarmed ahead of a forward run (disarm_ahead, below)
 static volatile uint64_t n_ahead_wide;   // faults whose window disarm_ahead widened past AHEAD_PAGES
 
@@ -472,6 +486,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     uint64_t a = down(addr, NP), e = up(addr + n, NP);
     if (!unit_watched(a)) return UINT64_MAX;
     uint64_t got = 0;
+    const int hot_after = reset && ww_eager() ? 1 : HOT_AFTER;
     plat_mutex_lock(&vm_lock);
     uint64_t arm_lo = 0, arm_hi = 0;   // the run of native pages to arm, flushed as one protection change
     for (uint64_t p = a; p < e; p += NP) {
@@ -499,7 +514,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                 if (c->skip[ix]) {
                     c->skip[ix]--;
                     keep = 1;
-                } else if (faults >= HOT_AFTER) {
+                } else if (faults >= hot_after) {
                     // Written every frame: each time it comes back after its queries, it stays writable twice as long
                     c->skip[ix] = (uint8_t)(HOT_QUERIES << c->level[ix]);
                     if (c->level[ix] < HOT_LEVELS) c->level[ix]++;
@@ -729,13 +744,15 @@ int plat_crash_dump(const char *path, const PlatCrash *c, const uint64_t (*range
 // more than one page in twenty of it gets written.
 #define AHEAD_PAGES 7
 #define AHEAD_MAX 31
+#define AHEAD_MAX_EAGER 63   // with XC2_WW_EAGER (above)
 
 static void disarm_ahead(uint64_t p) {
     Chunk *c = chunk_of(p);
     if (!c || p < NP || down(p - NP, GIB) != down(p, GIB)) return;
     if (c->np[((p - NP) % GIB) / NP] != W_DIRTY) return;   // not a forward run
+    const int ahead_max = __atomic_load_n(&ww_eager_now, __ATOMIC_RELAXED) ? AHEAD_MAX_EAGER : AHEAD_MAX;
     int behind = 1;   // written pages right behind the fault, in the same GiB
-    for (uint64_t b = p - 2 * NP; behind < AHEAD_MAX && b >= NP && down(b, GIB) == down(p, GIB); b -= NP, behind++)
+    for (uint64_t b = p - 2 * NP; behind < ahead_max && b >= NP && down(b, GIB) == down(p, GIB); b -= NP, behind++)
         if (c->np[(b % GIB) / NP] != W_DIRTY) break;
     int window = behind > AHEAD_PAGES ? behind : AHEAD_PAGES;
     if (window > AHEAD_PAGES) __atomic_add_fetch(&n_ahead_wide, 1, __ATOMIC_RELAXED);

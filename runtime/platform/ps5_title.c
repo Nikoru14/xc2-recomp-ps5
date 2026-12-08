@@ -403,9 +403,38 @@ static void *layout_check_main(void *arg) {
     return NULL;
 }
 
+// What one write-watch protection change costs (ps5_mem.c mprotect_n): a 16 KiB page made read-only and writable
+// again, 1000 times, in direct memory mapped for the CPU alone and for the CPU and the GPU as guest memory is. If the
+// GPU mapping is what makes a change cost ~30 us, the two differ.
+static void protect_check_one(const char *what, int prot) {
+    int64_t phys = -1;
+    void *v = NULL;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), 0x100000, 0x10000, PS5_KERNEL_DIRECT_TYPE_CPU,
+                                      &phys))
+        return;
+    if (sceKernelMapDirectMemory(&v, 0x100000, prot, 0, phys, 0x10000)) {
+        sceKernelReleaseDirectMemory(phys, 0x100000);
+        return;
+    }
+    uint8_t *q = (uint8_t *)v + 0x40000;
+    *(volatile uint8_t *)q = 1;
+    int fails = 0;
+    uint64_t t0 = plat_now_ns();
+    for (int i = 0; i < 1000; i++) {
+        fails += sceKernelMprotect(q, 0x4000, prot & ~PS5_KERNEL_PROT_CPU_WRITE) != 0;
+        fails += sceKernelMprotect(q, 0x4000, prot) != 0;
+    }
+    double us = (double)(plat_now_ns() - t0) / 2000 / 1000;
+    fprintf(stderr, "ps5: protect check: %-34s %.1f us a protection change (%d failed)\n", what, us, fails);
+    sceKernelMunmap(v, 0x100000);
+    sceKernelReleaseDirectMemory(phys, 0x100000);
+}
+
 static void layout_check(void) {
     const int guest = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | PS5_KERNEL_PROT_GPU_READ |
                       PS5_KERNEL_PROT_GPU_WRITE;
+    protect_check_one("direct memory, CPU only", PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+    protect_check_one("direct memory, CPU+GPU (guest memory)", guest);
     tlb_check_one("64 KiB alignment (guest memory now)", 0x10000, guest);
     tlb_check_one("2 MiB alignment", 0x200000, guest);
     pthread_t t;   // a thread of its own, so the title's main thread keeps its own affinity

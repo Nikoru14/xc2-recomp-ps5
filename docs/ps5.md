@@ -356,8 +356,15 @@ indirect calls by the measured counts. On the PC it gave +6.6 % on the trained p
    (`ps5_title.c` `pgo_start`).
 2. Play what should run faster (towns, fights, the field) for a while, then copy `xc2.profraw` to the PC.
 3. `~/xc2-ps5/toolchain/LLVM-22.1.8-Linux-X64/bin/llvm-profdata merge -o ~/xc2-ps5/xc2.profdata <xc2.profraw>`.
-4. `XC2_PS5_PGO_USE=~/xc2-ps5/xc2.profdata bash ~/xc2-recomp-ps5/ps5/kit/build_title_wsl.sh <install> <label>`, from
-   the same commit as step 1 (the profile names the generated C it counted).
+4. `bash ~/xc2-recomp-ps5/ps5/kit/build_title_wsl.sh <install> <label>`: every build uses `~/xc2-ps5/xc2.profdata`
+   when it is there (`XC2_PS5_PGO_USE=<file>` names another, `XC2_PS5_PGO_USE=none` builds without). The profile
+   counts the generated C, so it stays valid while the lifter's output does not change; functions it does not match
+   are compiled as without it.
+
+Measured in Torigoth Market (a profile of about 20 minutes of mixed play): 51.1, 48.9 and 50.9 fps (1 % low 36.4,
+36.0, 35.7; 111, 138 and 160 frames over 25 ms a minute) against 45.9 and 46.7 (32.8, 34.5; 313 and 250) without:
+about +9 %, and less than half the frames over 25 ms. The lifted code grew from 63.4 to 65.8 MiB (inlining by the
+counts).
 
 `ps5/native/ps5-pie.ld` places the profile sections with defined bounds (`__llvm_prf_names` in the read-only
 segment, which `ps5-native-tool` requires); the profiling pass makes each object ask for the SDK's

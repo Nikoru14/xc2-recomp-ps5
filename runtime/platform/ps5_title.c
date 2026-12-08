@@ -5,10 +5,14 @@
 //
 // SPDX-License-Identifier: MIT
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <ps5platform/kernel.h>
 
 #include "platform.h"
 #include "ps5.h"
@@ -121,9 +125,97 @@ static void sampler_start(void) {
         fprintf(stderr, "ps5: sampling the title's threads every %d ms into logs/stacks.log\n", ms);
 }
 
+
+// ---- memory check (mem-check.txt in the data folder): how fast the CPU reads, chases pointers and takes an
+// uncontended lock in three kinds of memory, so a slow kind shows. The game's main thread runs its own code nearly all
+// the time on the console (stack samples) and enters the SDK's critical section about 19,000 times a frame, an atomic
+// compare-exchange each; guest memory is direct memory mapped for the CPU and the GPU (ps5_mem.c back_units), and
+// memory the CPU does not cache would make exactly that code slow. Compared: the title's heap (malloc), direct memory
+// mapped for the CPU alone, and direct memory mapped as guest memory is.
+#define MC_BYTES (16u << 20)
+
+static double mc_ms(uint64_t t0) { return (double)(plat_now_ns() - t0) / 1e6; }
+
+static void mem_check_one(const char *what, uint8_t *p) {
+    if (!p) {
+        fprintf(stderr, "ps5: memory check: %s: not mapped\n", what);
+        return;
+    }
+    memset(p, 1, MC_BYTES);
+    // Sequential reads: 4 passes of 16 MiB
+    uint64_t t0 = plat_now_ns(), sum = 0;
+    for (int pass = 0; pass < 4; pass++)
+        for (uint32_t i = 0; i < MC_BYTES; i += 8) sum += *(volatile uint64_t *)(p + i);
+    double rd = mc_ms(t0);
+    // Dependent loads: a random cycle through 64-byte slots, 1M steps
+    uint32_t n = MC_BYTES / 64, *perm = malloc(n * sizeof *perm);
+    double chase = -1;
+    if (perm) {
+        for (uint32_t i = 0; i < n; i++) perm[i] = i;
+        uint64_t r = 0x9E3779B97F4A7C15ull;
+        for (uint32_t i = n - 1; i > 0; i--) {
+            r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+            uint32_t j = (uint32_t)(r % (i + 1)), t = perm[i];
+            perm[i] = perm[j], perm[j] = t;
+        }
+        for (uint32_t i = 0; i < n; i++) *(uint64_t *)(p + (uint64_t)perm[i] * 64) = (uint64_t)perm[(i + 1) % n] * 64;
+        free(perm);
+        uint64_t at = 0;
+        t0 = plat_now_ns();
+        for (int i = 0; i < 1000000; i++) at = *(volatile uint64_t *)(p + at);
+        chase = mc_ms(t0) * 1e6 / 1000000;
+        sum += at;
+    }
+    // Uncontended lock and unlock: a compare-exchange and a release store on one word, 1M times
+    volatile uint32_t *w = (volatile uint32_t *)(p + 4096);
+    *w = 0;
+    t0 = plat_now_ns();
+    for (int i = 0; i < 1000000; i++) {
+        uint32_t e = 0;
+        __atomic_compare_exchange_n(w, &e, 0x1001u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+    }
+    double lk = mc_ms(t0) * 1e6 / 1000000;
+    fprintf(stderr, "ps5: memory check: %-34s read %6.2f GB/s, dependent load %7.1f ns, lock+unlock %7.1f ns (%llu)\n",
+            what, 4.0 * MC_BYTES / (rd * 1e6), chase, lk, (unsigned long long)(sum & 1));
+}
+
+static uint8_t *mc_direct(int prot, int64_t *phys) {
+    *phys = -1;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), MC_BYTES, 0x10000, PS5_KERNEL_DIRECT_TYPE_CPU,
+                                      phys))
+        return NULL;
+    void *p = NULL;
+    if (sceKernelMapDirectMemory(&p, MC_BYTES, prot, 0, *phys, 0x10000)) {
+        sceKernelReleaseDirectMemory(*phys, MC_BYTES);
+        *phys = -1;
+        return NULL;
+    }
+    return p;
+}
+
+static void mem_check(void) {
+    char path[512];
+    snprintf(path, sizeof path, "%smem-check.txt", ps5_data_dir());
+    if (access(path, F_OK)) return;
+    const int cpu = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE;
+    const int gpu = PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE;
+    uint8_t *heap = malloc(MC_BYTES);
+    mem_check_one("title heap (malloc)", heap);
+    free(heap);
+    int64_t phys;
+    uint8_t *d = mc_direct(cpu, &phys);
+    mem_check_one("direct memory, CPU only", d);
+    if (d) sceKernelMunmap(d, MC_BYTES), sceKernelReleaseDirectMemory(phys, MC_BYTES);
+    d = mc_direct(cpu | gpu, &phys);
+    mem_check_one("direct memory, CPU+GPU (guest memory)", d);
+    if (d) sceKernelMunmap(d, MC_BYTES), sceKernelReleaseDirectMemory(phys, MC_BYTES);
+}
+
 static int title_main(int argc, char **argv, char **envp) {
     (void)envp;
     sampler_start();
+    mem_check();
     char answers[512], programs[512], done[512];
     snprintf(answers, sizeof answers, "%sseed-answers.bin", ps5_data_dir());
     snprintf(programs, sizeof programs, "%sseed-programs.bin", ps5_data_dir());

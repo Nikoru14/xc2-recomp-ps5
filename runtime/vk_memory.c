@@ -1579,6 +1579,9 @@ static MirrorAcc macc;                 // mirror_stat_lock: since the last summa
 static PlatMutex mirror_stat_lock = PLAT_MUTEX_INIT;
 static volatile int64_t m_live_n, m_live_bytes, m_refused_n[MR_N], m_refused_bytes[MR_N];
 static volatile int64_t m_host_n, m_host_bytes;   // mirrors in host memory (counted apart from m_live_*)
+#ifdef XC2_PS5
+static volatile int64_t m_budget_over;              // mirrors made device-local past the driver's budget
+#endif
 static volatile int64_t m_host_logged;            // all of them ever made: caps the log line in mirror_create
 static volatile int64_t m_flush_calls, m_flush_bytes, v_pages, v_skipped, v_mismatch;
 
@@ -1840,6 +1843,14 @@ static void mirror_create(PoolRec *r) {
     if (r1 >= SNAP_REGIONS) return refuse(r, MR_UNTRACKED, "outside the write-watched address space");
     uint64_t used, budget;
     int exact, host = vk_mem_vram(&used, &budget, &exact) && used + n + budget / 8 > budget;
+#ifdef XC2_PS5
+    // The console's heaps are one pool of direct memory that RADV reports as 8 GiB device-local and 4 GiB host, and
+    // its budget counts the imported guest memory too: usage read 7.6-9.5 GiB of the 8 through a session while every
+    // allocation succeeded. Going by it put the 480 MiB pool's mirror in host memory, which the GPU reads through the
+    // CPU's caches. The mirror goes device-local, and to host memory only when that allocation fails (below).
+    int budget_host = host;
+    host = 0;
+#endif
     uint32_t host_types = 0;
     if (host) {
         for (uint32_t t = 0; t < c->mem_props.memoryTypeCount; t++)
@@ -1864,6 +1875,21 @@ static void mirror_create(PoolRec *r) {
                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
     if (host) ai = (VmaAllocationCreateInfo){.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST, .memoryTypeBits = host_types};
     VkResult res = vmaCreateBuffer(c->vma, &bi, &ai, &r->mbuf, &r->malloc_, NULL);
+#ifdef XC2_PS5
+    if (res != VK_SUCCESS && !host) {   // device-local memory refused: host memory, as the budget would have chosen
+        for (uint32_t t = 0; t < c->mem_props.memoryTypeCount; t++)
+            if (!(c->mem_props.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) host_types |= 1u << t;
+        if (host_types) {
+            host = 1;
+            ai = (VmaAllocationCreateInfo){.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST, .memoryTypeBits = host_types};
+            res = vmaCreateBuffer(c->vma, &bi, &ai, &r->mbuf, &r->malloc_, NULL);
+        }
+    }
+    if (budget_host && !host && plat_inc64(&m_budget_over) <= 4)
+        rt_log("mem: pool %#llx+%#llx gets its %.1f MiB mirror device-local past the driver's budget (%.0f of %.0f MiB "
+               "in use): the console's heaps are one memory", (unsigned long long)r->lo, (unsigned long long)r->size,
+               n / 1048576.0, used / 1048576.0, budget / 1048576.0);
+#endif
     if (res != VK_SUCCESS) {
         r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL;
         char why[96];

@@ -34,6 +34,7 @@
 
 void ps5_alt_stack(void);                                // ps5_mem.c
 int ps5_mem_write_begin(uint64_t addr, uint64_t n);     // ps5_mem.c
+void ps5_mem_will_write(uint64_t addr, uint64_t n);     // ps5_mem.c
 void ps5_mem_write_end(int slot);
 void ps5_mem_describe(uint64_t addr, uint64_t n);
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
@@ -921,9 +922,16 @@ void plat_file_close(PlatFile *f) {
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     int slot = ps5_mem_write_begin((uint64_t)(uintptr_t)buf, n);
     ssize_t k;
-    do k = pread(fd_of(f), buf, n, (off_t)off);
-    while (k < 0 && errno == EINTR);
-    int e = errno;
+    int e = 0;
+    // EFAULT: a page of the buffer was made read-only after the disarm (a slot-less write when the table was full, or
+    // a protection change elsewhere); disarm again and retry a few times before reporting it
+    for (int tries = 0;; tries++) {
+        do k = pread(fd_of(f), buf, n, (off_t)off);
+        while (k < 0 && errno == EINTR);
+        e = errno;
+        if (k >= 0 || e != EFAULT || tries == 3) break;
+        ps5_mem_will_write((uint64_t)(uintptr_t)buf, n);
+    }
     if (k < 0 && e == EFAULT) {
         static volatile int32_t told;
         if (plat_inc32(&told) <= 4) {

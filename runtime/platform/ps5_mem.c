@@ -491,9 +491,13 @@ void ps5_mem_will_write(uint64_t addr, uint64_t n) {
 }
 
 // Registers [addr, addr + n) as a kernel write in flight and disarms its pages; the slot to pass to _end, -1 when the
-// table is full (the write then races the query, as before).
+// table is full (the write then races the query, as before). The slot is taken under vm_lock, which plat_mem_written
+// holds from its in_flight check until its pages are armed: registered between the two, a write would find a page not
+// yet armed, leave it, and meet it read-only in the kernel (a RomFS read refused on the title screen). Under the lock
+// the query either sees the slot or has finished arming, and the disarm below then undoes it.
 int ps5_mem_write_begin(uint64_t addr, uint64_t n) {
     int slot = -1;
+    plat_mutex_lock(&vm_lock);
     plat_mutex_lock(&inflight_lock);
     for (int i = 0; i < INFLIGHT && slot < 0; i++)
         if (!inflight[i].lo) {
@@ -502,6 +506,7 @@ int ps5_mem_write_begin(uint64_t addr, uint64_t n) {
             slot = i;
         }
     plat_mutex_unlock(&inflight_lock);
+    plat_mutex_unlock(&vm_lock);
     ps5_mem_will_write(addr, n);
     return slot;
 }

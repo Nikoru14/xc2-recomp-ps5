@@ -307,7 +307,16 @@ Tried after that, measured, and not taken:
 - ThinLTO over the generated code (`build_game.py --ps5-lto`, `XC2_PS5_LTO=1` for `build_title_wsl.sh`): links with
   the SDK's lld and runs, 48-54 fps against 48-55; off by default.
 - Splitting the replay over two threads: not started, as the replay thread waits 38 % of the time even in fights. It
-  becomes worth it only when a profile shows the replay thread running nearly all the time.
+  becomes worth it only when a profile shows the replay thread running nearly all the time. Torigoth Market (37-44
+  fps, the overlay's "GPU frame prep" 27 ms) did not show it either: the replay thread waited 26-38 % of the time
+  there, and the 27 ms includes waiting for the render thread's next submit.
+
+Torigoth Market with `trace = sched` (37-44 fps): the game's threads keep 1.9-2.1 of the 3 virtual cores busy, so they
+are not short of cores; the render thread waits for a core 0 % of the time and the main thread 6 %. The render thread
+runs 68 %, is in host calls (the submit) 10 % and waits 22 % on one condition variable, for the main thread's next
+frame; the main thread runs 59 % and waits 24 % on a condition variable and 11 % on locks its job workers (`0x1021`,
+`0x1022`) hold. The replay's frame bound held the game back for 24-104 ms a minute. The frame there is the main and
+render threads' own game code taking turns, at 60 fps again as soon as one leaves the market.
 
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
 pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an

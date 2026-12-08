@@ -556,11 +556,27 @@ static int word_wait(volatile uint32_t *w, uint32_t val, uint64_t ns) {
 
 static void word_wake(volatile uint32_t *w, int n) { _umtx_op((void *)w, UMTX_OP_WAKE_PRIVATE, (u_long)n, NULL, NULL); }
 
+// The waits of the locks and condition variables below never sleep unbounded: each sleeps at most BOUNDED_NS and is
+// then taken as woken (the callers look at the word again, as after any wake). XC2PS5-test-hang's hang report found the
+// renderer's replay and present threads both asleep on the same lock (runtime/vk_backend.c, vk_present_drain and
+// present_main) with no thread inside it, and play went on when the report's signal broke their sleep: a wake was lost
+// on the console. A bounded sleep that ends with the word changed is such a lost wake: counted, the first ones logged.
+#define BOUNDED_NS 20000000ull
+static volatile int32_t lost_wakes;
+
+static void word_wait_bounded(volatile uint32_t *w, uint32_t val) {
+    if (word_wait(w, val, BOUNDED_NS) || __atomic_load_n(w, __ATOMIC_RELAXED) == val) return;
+    int32_t n = __atomic_add_fetch(&lost_wakes, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || !(n & (n - 1)))
+        fprintf(stderr, "platform: a wait on %p outlived a change of its word (%d so far): a lost wake, recovered\n",
+                (void *)w, n);
+}
+
 static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)&m->p; }
 
 static void lk_sleep(volatile uint32_t *w, uint32_t s) {
     if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
-    word_wait(w, s | LK_S, 0);
+    word_wait_bounded(w, s | LK_S);
 }
 
 static void lk_wake(volatile uint32_t *w) {
@@ -631,7 +647,7 @@ void plat_cond_init(PlatCond *c) { c->p = 0; }
 void plat_cond_wait(PlatCond *c, PlatMutex *m) {
     uint32_t seq = __atomic_load_n(cv(c), __ATOMIC_RELAXED);
     plat_mutex_unlock(m);
-    word_wait(cv(c), seq, 0);
+    word_wait_bounded(cv(c), seq);
     plat_mutex_lock(m);
 }
 

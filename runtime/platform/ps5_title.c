@@ -194,10 +194,36 @@ static uint8_t *mc_direct(int prot, int64_t *phys) {
     return p;
 }
 
+// The CPU's own pace, for comparison with the same lines from a PC: a chain of dependent integer operations (one or
+// two cycles each on any x86-64 core, so the time says the clock the title gets), and a thread-local variable read,
+// which the console's compiler makes a call of __emutls_get_address instead of one load.
+static _Thread_local volatile uint64_t mc_tls;
+
+static __attribute__((noinline)) uint64_t mc_chain(uint64_t x, int n) {
+    for (int i = 0; i < n; i++) {
+        x = x * 0x9E3779B97F4A7C15ull + 1;
+        __asm__ volatile("" : "+r"(x));
+    }
+    return x;
+}
+
+static void cpu_check(void) {
+    uint64_t t0 = plat_now_ns();
+    uint64_t x = mc_chain(1, 100000000);
+    double chain = mc_ms(t0);
+    t0 = plat_now_ns();
+    for (int i = 0; i < 10000000; i++) mc_tls += (uint64_t)i;
+    double tls = mc_ms(t0) * 1e6 / 10000000;
+    fprintf(stderr, "ps5: cpu check: 100M dependent multiply-adds in %.0f ms (%.2f ns each, ~4 cycles at 3.5 GHz = "
+            "1.14 ns), thread-local read+write %.1f ns (%llu)\n", chain, chain * 1e6 / 100000000, tls,
+            (unsigned long long)(x & 1));
+}
+
 static void mem_check(void) {
     char path[512];
     snprintf(path, sizeof path, "%smem-check.txt", ps5_data_dir());
     if (access(path, F_OK)) return;
+    cpu_check();
     const int cpu = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE;
     const int gpu = PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE;
     uint8_t *heap = malloc(MC_BYTES);

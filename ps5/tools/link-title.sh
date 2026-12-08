@@ -95,7 +95,7 @@ radv_link_flags+=(--wrap=exit --wrap=_Exit --wrap=_exit)
 radv_link_flags+=(--wrap=_umtx_op)
 
 # build_game.py --ps5-lto: the generated objects are LLVM bitcode, and lld runs ThinLTO over them (XC2_LINK_LTO holds
-# its options: jobs, cache, optimization level)
+# its options: jobs, cache, optimization level); --pgo-generate adds --no-dependent-libraries there (tools/ps5_build.py)
 read -r -a lto_flags <<< "${XC2_LINK_LTO:-}"
 
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" "${lto_flags[@]}" \

@@ -35,6 +35,32 @@ DATA = '/data/XC2'
 MODULE_SDK, COMPANION_SDK, FSELF_MAGIC = '0x02000009', '0x08050001', '0x1D3D154F'
 
 
+# compiler-rt's profile runtime for --pgo-generate (Ps5.profile_runtime): the files at LLVM 22.1.8, the LLVM the PS5
+# toolchain uses (ps5/kit/setup_toolchain.sh), with their SHA-256
+PROFILE_RT_URL = 'https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt'
+PROFILE_RT_FILES = {
+    'InstrProfiling.c': 'a573ba08d49b9d015523b1975c643e7987e0b2e0cabf2780df04dc350cf2dcd0',
+    'InstrProfiling.h': 'a378461a6e38287f2a0f749c43334546a9d9e5b7135abab776a5cc609e8117db',
+    'InstrProfilingInternal.c': 'bc9fd759ec4a14f5fe359a10266b62bb8d9a997217f7232d2c43054c733973ea',
+    'InstrProfilingInternal.h': '15f5865177030c25fc4190a4aa1b87a39fe8c908e506770400baffb10190ea1d',
+    'InstrProfilingBuffer.c': '2cd53d0ad1267ac5710638256fae583039101fac5b09947bf0a0a3c69a8e860d',
+    'InstrProfilingMerge.c': '3cfa964671cf5804d128404fd724698c75fe6df5e8ded1b8d0fd98913513361d',
+    'InstrProfilingMergeFile.c': '255aef89817dcde56961d6e51c2e7e4eb3259fa967f5c34c2aad963fce6b52eb',
+    'InstrProfilingNameVar.c': '7f94805fe61285411f843db3b3c69d64e6d1f2bff10b4552d2254afd8a8a5f73',
+    'InstrProfilingVersionVar.c': 'f13fe99b4a6cc607599569a4273013c69af24e68249203bf9d46f44930dbc525',
+    'InstrProfilingWriter.c': '7b4ce229d31fbd1d15bd524876627d6b4f661f177496679af28200b7695e5396',
+    'InstrProfilingPlatformLinux.c': '9e2b373a338eaa6dc370187e2912ef2acb3eeb61d76f8bb032bb364a08c25562',
+    'InstrProfilingFile.c': '6a4e2752b8f4f390957026a6a995c4979d46f26f6f3a85ab69df3e80730086c1',
+    'InstrProfilingUtil.c': '0057b49b3e05424aba15fff0df926847c3a1b1a30a5ee5d5a439aa23359e2aee',
+    'InstrProfilingUtil.h': '8acefed462a4370ef552627de3267e1fd98ec309f93776cd51403e741b75740c',
+    'InstrProfilingValue.c': 'f90000bb6b525d4bd7ede8dc9929bde7fc6ac51e8af80fd68443759e6a799857',
+    'InstrProfilingPort.h': '19055831ea9fd98b8d056b906a272323484ee4d948962ad597c263a77332fbb5',
+    'WindowsMMap.h': '4a311829a23ed5e744030626465c198925e067d18773aa93cc1ef15134be29f9',
+    'profile/InstrProfData.inc': 'fd36dfadf0ca00d0bb3bf2b958c28011fe85724ce5e3c64ec02117e771fa3768',
+    'profile/instr_prof_interface.h': 'e799e4872db5104692980bd2a7349d383d1dfeee9fe02eb3e5ede302dc23c7e0',
+}
+
+
 class Ps5:
     """Where the PS5 toolchain and libraries are, from the command line."""
 
@@ -100,7 +126,56 @@ class Ps5:
                 *map(Path, self.libs())]
 
     def libs(self):
-        return [(self.deps / 'lib' / f'lib{n}.a').as_posix() for n in ('SDL3', 'opus', 'vpx', 'zstd')]
+        return [(self.deps / 'lib' / f'lib{n}.a').as_posix() for n in ('SDL3', 'opus', 'vpx', 'zstd')] + \
+            [p.as_posix() for p in getattr(self, 'extra_libs', [])]
+
+    def profile_runtime(self, out):
+        """LLVM's profile runtime (compiler-rt/lib/profile) built for the console, for build_game.py --pgo-generate:
+        LLVM 22's release ships it for Linux only, whose objects call glibc. Its sources at the tag of the LLVM the
+        build uses are fetched once into out/profile-rt (Apache-2.0 WITH LLVM-exception; nothing of it enters the
+        repository), checked against PROFILE_RT_FILES, and compiled with the SDK's compiler into one archive. The
+        compiler defines __FreeBSD__, so the runtime takes its ELF path (sections bounded by __start_/__stop_, which
+        ps5/native/ps5-pie.ld defines); COMPILER_RT_PROFILE_BAREMETAL leaves out the build-ID note reader, which needs
+        ELF headers the SDK does not have, so the raw profile carries no build ID."""
+        import hashlib
+        import urllib.request
+        src = out / 'profile-rt' / 'src'
+        lib = out / 'profile-rt' / 'libclang_rt.profile-ps5.a'
+        for name, digest in PROFILE_RT_FILES.items():
+            path = src / name
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                where = 'include/profile/' + name[len('profile/'):] if name.startswith('profile/') else 'lib/profile/' + name
+                url = f'{PROFILE_RT_URL}/{where}'
+                print(f'build_game: fetching {url}')
+                data = urllib.request.urlopen(url, timeout=60).read()
+                if hashlib.sha256(data).hexdigest() != digest:
+                    sys.exit(f'build_game: {url} does not match its pinned hash')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        units = sorted(n for n in PROFILE_RT_FILES if n.endswith('.c'))
+        if lib.is_file() and all(lib.stat().st_mtime >= (src / n).stat().st_mtime for n in PROFILE_RT_FILES):
+            return lib
+        objs = []
+        for unit in units:
+            obj = out / 'profile-rt' / 'obj' / (Path(unit).stem + '.o')
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            run([*self.compiler().split(), '-O2', '-fPIC', '-fno-omit-frame-pointer', f'-I{src.as_posix()}',
+                 '-DCOMPILER_RT_HAS_UNAME=1', '-DCOMPILER_RT_HAS_ATOMICS=1', '-DCOMPILER_RT_HAS_FCNTL_LCK=1',
+                 '-DCOMPILER_RT_PROFILE_BAREMETAL=1' if unit == 'InstrProfilingPlatformLinux.c' else '-DXC2_PS5=1',
+                 '-c', (src / unit).as_posix(), '-o', obj.as_posix()])
+            objs.append(obj.as_posix())
+        # procctl is FreeBSD's and the console has none; the runtime calls it only around a profile merge, to keep
+        # the parent's death signal of a process a title does not have
+        shim = out / 'profile-rt' / 'xc2_procctl.c'
+        write_if_changed(shim, '#include <errno.h>\nint procctl(int idtype, long id, int cmd, void *data) {\n'
+                               '    (void)idtype, (void)id, (void)cmd, (void)data;\n    errno = ENOSYS;\n'
+                               '    return -1;\n}\n')
+        obj = out / 'profile-rt' / 'obj' / 'xc2_procctl.o'
+        run([*self.compiler().split(), '-O2', '-fPIC', '-c', shim.as_posix(), '-o', obj.as_posix()])
+        objs.append(obj.as_posix())
+        lib.unlink(missing_ok=True)
+        run([(self.sdk / 'bin' / 'llvm-ar').as_posix(), 'rcs', lib.as_posix(), *objs])
+        return lib
 
     def radv_isolated(self, out):
         """RADV as one object whose only global definitions are its loader entry points (vk_icd*). The archive is linked
@@ -129,8 +204,12 @@ class Ps5:
         radv = self.radv_isolated(out)
         # --ps5-lto: lld's ThinLTO options, as build_game.py use_lto gives the PC link through the compiler driver
         lto = getattr(self, 'lto_jobs', 0)
-        env = (f'XC2_LINK_LTO="--thinlto-jobs={lto} --thinlto-cache-dir=$builddir/lto-cache --lto-O2" '
-               if lto else '')
+        flags = f'--thinlto-jobs={lto} --thinlto-cache-dir=$builddir/lto-cache --lto-O2' if lto else ''
+        # --pgo-generate: the profiling pass makes each object ask for the SDK's libclang_rt.profile_nosubmission.a;
+        # this build links its own (profile_runtime), so lld skips such requests
+        if getattr(self, 'extra_libs', None):
+            flags = (flags + ' --no-dependent-libraries').strip()
+        env = f'XC2_LINK_LTO="{flags}" ' if flags else ''
         return ['rule link_ps5',
                 f'  command = {env}RADV_ARCHIVE={radv.as_posix()} bash {script} $out $builddir/ps5link '
                 f'{self.vulkan.as_posix()} {self.sdk.as_posix()} $in {" ".join(self.libs())}',

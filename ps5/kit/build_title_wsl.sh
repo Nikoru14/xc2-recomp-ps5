@@ -65,6 +65,17 @@ icon=()
 [[ -f $install/ps5-art/pic0.dds ]] && icon+=(--ps5-art "$install/ps5-art")
 # XC2_PS5_LTO=1: ThinLTO over the game's code (build_game.py --ps5-lto), being measured on the console
 if [[ ${XC2_PS5_LTO:-0} == 1 ]]; then icon+=(--ps5-lto); fi
+# Profile-guided optimization (docs/ps5.md): XC2_PS5_PGO_GENERATE=1 makes a profiling build that writes
+# /data/XC2/logs/xc2.profraw while it is played; XC2_PS5_PGO_USE=<file>.profdata (llvm-profdata merge of that file)
+# compiles the game's code with the profile. Without either, $work/xc2.profdata is used when it is there (the profile
+# stays valid while the lifter's output does not change); XC2_PS5_PGO_USE=none builds without it.
+pgo_use=${XC2_PS5_PGO_USE:-}
+if [[ -z $pgo_use && ${XC2_PS5_PGO_GENERATE:-0} != 1 && -f $work/xc2.profdata ]]; then
+    pgo_use=$work/xc2.profdata
+    echo "    profile-guided optimization with $pgo_use (XC2_PS5_PGO_USE=none builds without it)"
+fi
+if [[ ${XC2_PS5_PGO_GENERATE:-0} == 1 ]]; then icon+=(--pgo-generate)
+elif [[ -n $pgo_use && $pgo_use != none ]]; then icon+=(--pgo-use "$pgo_use"); fi
 "$py" tools/build_game.py --target ps5 --version "$version" --exefs "$install/exefs" --romfs "$install/romfs" \
     --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label" "${icon[@]}"
 

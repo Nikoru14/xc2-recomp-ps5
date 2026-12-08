@@ -1257,7 +1257,14 @@ int plat_stderr_path(char *out, size_t cap) {
 // ---- process
 
 // A title must not exit(): the shell closes it (SIGSYS dialog otherwise, as the PS2 ports found).
+#ifdef XC2_PGO_GENERATE
+void ps5_pgo_write(void);   // ps5_title.c: the profile counters of a build_game.py --pgo-generate build
+#endif
+
 void plat_exit(int code) {
+#ifdef XC2_PGO_GENERATE
+    ps5_pgo_write();
+#endif
     logq_drain();
     fprintf(stderr, "platform: closing the title (status %d)\n", code);
     fflush(stdout);

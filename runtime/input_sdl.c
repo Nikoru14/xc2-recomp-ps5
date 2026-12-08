@@ -124,7 +124,11 @@ static void cursor_apply(void) {
                !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
     if (want == captured) return;
     if (!SDL_SetWindowRelativeMouseMode(win, want)) {
-        rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
+        // A platform without it (the PS5's SDL driver) fails on every focus change: the first few are enough
+        static int told;
+        if (told < 3 && ++told)
+            rt_log("input: relative mouse mode %s failed (%s)%s", want ? "on" : "off", SDL_GetError(),
+                   told == 3 ? "; not logged again" : "");
         return;
     }
     plat_xchg32(&mouse_dx, 0);

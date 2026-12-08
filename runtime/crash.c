@@ -28,6 +28,9 @@
 #include "host.h"
 #include "mods.h"
 #include "platform/platform.h"
+#ifdef XC2_PS5
+void ps5_host_stacks(void (*out)(void *ctx, const char *line), void *ctx);   // platform/ps5.c
+#endif
 #include "sysinfo.h"
 #include "vk.h"
 
@@ -619,9 +622,18 @@ void crash_hang_report(int64_t seconds) {
     rep_path[0] = dump_path[0] = 0;
     header("hang", "hang");
     outf("no frame presented for %lld s\n", (long long)seconds);
+#ifdef XC2_PS5
+    // The host threads first (the PS5 dump has no host frames in the guest list) and the GPU next: the reports that
+    // reached the guest threads on the console were cut off there, before the GPU line
+    section("host threads");
+    ps5_host_stacks(out_line, "  ");
+    gpu_section();
+#endif
     section("guest threads");
     kern_threads_dump(out_line, "  ", 0);
+#ifndef XC2_PS5
     gpu_section();
+#endif
     outf("hang report: %s\n==== end of the report ====\n", rep_path[0] ? rep_path : "no folder to write it in");
     write_file();
     __atomic_store_n(&rep_owner, 0, __ATOMIC_RELEASE);

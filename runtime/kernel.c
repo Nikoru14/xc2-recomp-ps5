@@ -2015,7 +2015,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
         lock();
         thr_link(t);
         unlock();
-        if (!plat_thread_spawn(thread_main, t, "guest", HOST_STACK)) rt_fatal("kernel: cannot start a guest thread");
+        char name[24];   // the handle in the host thread's name, so host stack dumps and samples tell threads apart
+        snprintf(name, sizeof name, "guest %x", t->handle);
+        if (!plat_thread_spawn(thread_main, t, name, HOST_STACK)) rt_fatal("kernel: cannot start a guest thread");
         if (rt_trace & RT_TRACE_SVC) {
             char d[128];
             rt_log("CreateThread %#x entry %s stack %#llx prio %d core %d", t->handle,

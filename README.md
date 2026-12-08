@@ -1,4 +1,10 @@
-# XC2 Recomp
+# XC2 Recomp for the PlayStation 5
+
+> [!NOTE]
+> **This is the PS5 fork of [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp).** For the PS5 build, start
+> with [ps5/README.md](ps5/README.md); the console notes are in [docs/ps5.md](docs/ps5.md). The rest of this page is
+> the original project's README, about the Windows and Linux builds: get those, and report problems with them, at
+> [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp).
 
 <a href="https://recomplauncher.com/game/xc2-recomp-2"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
@@ -55,7 +61,7 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Requirements: Windows 10 or later, or Linux 6.7 or later with glibc 2.34, an x86-64 CPU with AVX2, a GPU with Vulkan 1.3 and `VK_EXT_external_memory_host`, about 25 GiB free during setup (20 GiB after).
 
-1. Download `XC2-Setup-<version>-windows.zip` from [Releases](../../releases/latest) and unpack it.
+1. Download `XC2-Setup-<version>-windows.zip` from [Releases](https://github.com/AksharDP/xc2-recomp/releases/latest) and unpack it.
 2. Start `XC2-Setup.exe`. If SmartScreen warns about an unsigned app, choose *More info*, then *Run anyway*.
 3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once.
 4. Play `xc2.exe` from the install folder.

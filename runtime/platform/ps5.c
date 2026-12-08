@@ -29,8 +29,6 @@
 
 #include <ps5platform/kernel.h>
 
-#include "cfg.h"
-#include "host.h"
 #include "platform.h"
 #include "ps5.h"
 
@@ -101,13 +99,10 @@ static void live_remove(PlatThread *t) {
     plat_mutex_unlock(&live_lock);
 }
 
-static void layout_start(PlatThread *t);   // thread placement, below
-
 static void *thread_main(void *p) {
     PlatThread *t = p;
     ps5_alt_stack();
     if (t->name[0]) pthread_set_name_np(pthread_self(), t->name);
-    layout_start(t);
     t->fn(t->arg);
     return NULL;
 }
@@ -202,85 +197,6 @@ int plat_process_affinity(uint64_t mask) {
     for (PlatThread *t = live; t; t = t->next) affinity_set(t->t, mask);
     plat_mutex_unlock(&live_lock);
     return ok;
-}
-
-// ---- thread placement (XC2_CPU_LAYOUT, cpu_layout in xc2.ini). The console's CPU is two clusters of four Zen 2
-// cores with two threads each: CPUs 0-7 share one 4 MiB L3 and CPUs 8-15 another, and CPUs 2k and 2k+1 are one core's
-// two threads. A cache line moving between the clusters goes through the memory fabric, several times slower than
-// inside one. The title has CPUs 0-12; the kernel places its threads freely.
-//   off  the kernel places every thread (the default).
-//   ccx  the game's threads, the replay and every thread not listed as background keep to the first cluster, where
-//        the main and render threads, the job workers and the replay hand their data over through one L3; the
-//        background threads (shader translation, pipeline builds, preloads, diagnostics) keep to the second.
-//   pin  as ccx, and the render, main and replay threads get a core each (CPUs 0, 2 and 4), whose second threads
-//        (1, 3, 5) only the light threads (presentation, completion, copy helpers, audio) share; the other game
-//        threads get core 3 (CPUs 6, 7) and the second cluster.
-// With XC2_AB set (ab in xc2.ini) the layout holds in the B blocks only, so one run compares it with the kernel's
-// placement (tools/ab_summary.py). perf.c cpu_placement calls ps5_cpu_layout_frame on every present, on the render
-// thread, which is how the render thread is known.
-enum { LAYOUT_OFF, LAYOUT_CCX, LAYOUT_PIN };
-#define CPUS_CCX0 0xffull
-#define CPUS_CCX1 (TITLE_CPUS & ~CPUS_CCX0)
-static int layout_mode = -1, layout_applied = -1;
-static pthread_t render_thread;
-static volatile int have_render;
-
-static int background_name(const char *n) {
-    static const char *const bg[] = {"xlate", "pipe worker", "pipe prewarm", "pipe autosave", "lib prebuild",
-                                     "lib warm", "prewarm", "shader prewarm", "shader prepare", "use preload",
-                                     "perfmon", "hang_watch", "stack sampler", "save commit", "screenshot",
-                                     "flight dump", "callcap", "writer", "reap"};
-    for (size_t i = 0; i < sizeof bg / sizeof *bg; i++)
-        if (!strcmp(n, bg[i])) return 1;
-    return 0;
-}
-
-// The CPUs a thread named n may use under layout m; render says it is the render thread.
-static uint64_t layout_mask(int m, const char *n, int render) {
-    if (m == LAYOUT_OFF) return TITLE_CPUS;
-    if (background_name(n)) return CPUS_CCX1;
-    if (m == LAYOUT_CCX) return CPUS_CCX0;
-    if (render) return 1ull << 0;
-    if (!strcmp(n, "guest main")) return 1ull << 2;
-    if (!strcmp(n, "vk replay")) return 1ull << 4;
-    if (!strncmp(n, "guest ", 6)) return 0xc0ull | CPUS_CCX1;
-    return 0x2aull | 0xc0ull;   // light threads: the hot cores' second threads and core 3
-}
-
-static void layout_place(PlatThread *t, int m) {
-    int render = __atomic_load_n(&have_render, __ATOMIC_ACQUIRE) && pthread_equal(t->t, render_thread);
-    affinity_set(t->t, layout_mask(m, t->name, render));
-}
-
-void ps5_cpu_layout_frame(int b) {
-    if (layout_mode < 0) {
-        const char *e = cfg_get("XC2_CPU_LAYOUT");
-        layout_mode = !e || !*e || !strcmp(e, "off") ? LAYOUT_OFF : !strcmp(e, "pin") ? LAYOUT_PIN
-                    : !strcmp(e, "ccx") ? LAYOUT_CCX : LAYOUT_OFF;
-        if (e && *e && strcmp(e, "off") && layout_mode == LAYOUT_OFF)
-            fprintf(stderr, "platform: cpu_layout '%s' unknown (off, ccx, pin): off\n", e);
-        else if (layout_mode != LAYOUT_OFF)
-            rt_log("cpu: layout %s%s (XC2_CPU_LAYOUT)", layout_mode == LAYOUT_PIN ? "pin" : "ccx",
-                   cfg_get("XC2_AB") && *cfg_get("XC2_AB") ? ", in the A/B test's B blocks only" : "");
-    }
-    if (layout_mode == LAYOUT_OFF) return;
-    if (!__atomic_load_n(&have_render, __ATOMIC_ACQUIRE)) {
-        render_thread = pthread_self();
-        __atomic_store_n(&have_render, 1, __ATOMIC_RELEASE);
-    }
-    const char *ab = cfg_get("XC2_AB");
-    int m = ab && *ab && !b ? LAYOUT_OFF : layout_mode;
-    if (m == layout_applied) return;
-    plat_mutex_lock(&live_lock);
-    __atomic_store_n(&layout_applied, m, __ATOMIC_RELEASE);
-    for (PlatThread *t = live; t; t = t->next) layout_place(t, m);
-    plat_mutex_unlock(&live_lock);
-}
-
-// A thread that starts after the layout was applied takes its place itself.
-static void layout_start(PlatThread *t) {
-    int m = __atomic_load_n(&layout_applied, __ATOMIC_ACQUIRE);
-    if (m > LAYOUT_OFF) layout_place(t, m);
 }
 
 // The console answers pthread_getcpuclockid with the caller's clock for every thread (mkw-pit-stop docs/ps5/ps5.md),

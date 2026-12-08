@@ -33,6 +33,7 @@
 
 #include <ps5platform/kernel.h>
 
+#include "cfg.h"
 #include "platform.h"
 #include "ps5.h"
 
@@ -117,10 +118,55 @@ static int apply_native(uint64_t lo, uint64_t hi) {
     return ok;
 }
 
+// Large pages. The CPU finds a page's physical address in its TLB, and a miss walks the page tables. Guest memory
+// mapped with 64 KiB alignment gets small pages, so the game's data, spread over gigabytes, misses the TLB often: the
+// console's page check (ps5_title.c layout_check) measured 31 ns a load one load per 16 KiB page over 256 MiB, and
+// 12 ns over the same memory with physical and virtual addresses aligned to 2 MiB, where the kernel uses 2 MiB pages.
+// A write-watch protection change of one 16 KiB page inside such a mapping works and keeps the data (the same check).
+// So the 2 MiB-aligned middle of a run is allocated and mapped with 2 MiB alignment; the ends, and everything when
+// XC2_LARGE_PAGES=0 (large_pages = 0 in xc2.ini), as before.
+static uint64_t down(uint64_t v, uint64_t a) { return v & ~(a - 1); }
+static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+#define LARGE 0x200000ull
+static volatile uint64_t large_bytes;   // backed with 2 MiB alignment, for the log
+static int large_pages_on(void) {
+    const char *e = cfg_get("XC2_LARGE_PAGES");   // not kept: memory is backed before xc2.ini is read
+    return !(e && !strcmp(e, "0"));
+}
+static int back_units(uint64_t lo, uint64_t hi);
+
+static int back_large(uint64_t lo, uint64_t hi) {
+    uint64_t len = hi - lo;
+    int64_t phys = -1;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), len, LARGE, PS5_KERNEL_DIRECT_TYPE_CPU,
+                                      &phys))
+        return 0;
+    void *p = (void *)(uintptr_t)lo;
+    int32_t rc = sceKernelMapDirectMemory(&p, len, PROT_CPU_RW | PROT_GPU, PS5_KERNEL_MAP_FIXED, phys, LARGE);
+    if (rc || p != (void *)(uintptr_t)lo) {
+        if (!rc) sceKernelMunmap(p, len);
+        sceKernelReleaseDirectMemory(phys, len);
+        return 0;
+    }
+    memset(p, 0, len);
+    for (uint64_t a = lo; a < hi; a += UNIT) chunk_of(a)->phys[unit_ix(a)] = phys + (int64_t)(a - lo);
+    __atomic_add_fetch(&backed_bytes, len, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&large_bytes, len, __ATOMIC_RELAXED);
+    return 1;
+}
+
 // Direct memory for the units [lo, hi), none backed yet: one allocation and one mapping for the run where the kernel
 // allows, cleared.
 static int back_units(uint64_t lo, uint64_t hi) {
     uint64_t len = hi - lo;
+    if (len >= LARGE && split_release_ok && large_pages_on()) {
+        uint64_t mlo = up(lo, LARGE), mhi = down(hi, LARGE);
+        if (mhi > mlo && back_large(mlo, mhi)) {
+            if (mlo > lo && !back_units(lo, mlo)) return 0;
+            return mhi >= hi || back_units(mhi, hi);
+        }
+    }
     if (!split_release_ok && len > UNIT) {
         for (uint64_t a = lo; a < hi; a += UNIT)
             if (!back_units(a, a + UNIT)) return 0;
@@ -183,8 +229,6 @@ static int all_ours(uint64_t a, uint64_t e, int committed) {
     return 1;
 }
 
-static uint64_t down(uint64_t v, uint64_t a) { return v & ~(a - 1); }
-static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 static int reserve_locked(uint64_t addr, uint64_t n, int watch) {
     for (uint64_t g = down(addr, GIB); g < addr + n; g += GIB) {
@@ -495,9 +539,11 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
             static uint64_t d0, w0;
             uint64_t d = n_ahead, wd = n_ahead_wide;
             fprintf(stderr, "platform: write watch, last 60 s: %llu faults, %llu pages armed, %llu kept writable as "
-                    "hot, %llu disarmed ahead (%llu faults with a widened window), %llu protection changes\n",
+                    "hot, %llu disarmed ahead (%llu faults with a widened window), %llu protection changes; guest "
+                    "memory %llu MiB backed, %llu MiB with 2 MiB pages since the start\n",
                     (unsigned long long)(f - f0), (unsigned long long)(ar - a0), (unsigned long long)(h - h0),
-                    (unsigned long long)(d - d0), (unsigned long long)(wd - w0), (unsigned long long)(pc - p0));
+                    (unsigned long long)(d - d0), (unsigned long long)(wd - w0), (unsigned long long)(pc - p0),
+                    (unsigned long long)(backed_bytes >> 20), (unsigned long long)(large_bytes >> 20));
             f0 = f, a0 = ar, h0 = h, p0 = pc, d0 = d, w0 = wd;
         }
     }

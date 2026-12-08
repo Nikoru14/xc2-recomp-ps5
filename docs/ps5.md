@@ -318,6 +318,15 @@ frame; the main thread runs 59 % and waits 24 % on a condition variable and 11 %
 `0x1022`) hold. The replay's frame bound held the game back for 24-104 ms a minute. The frame there is the main and
 render threads' own game code taking turns, at 60 fps again as soon as one leaves the market.
 
+Measured on the console's CPU layout (`mem-check.txt`, `ps5_title.c` `layout_check`): a cache line's round trip is
+53-56 ns inside one four-core cluster and 477-482 ns between the two clusters, but keeping the game's threads on one
+cluster (an A/B run in Torigoth Market) changed the frame time by 0.4 %, and one thread per core (`one_per_core`) by
+0.9 %: the kernel's placement is fine. Page size matters: one load per 16 KiB page over 256 MiB costs 31 ns with
+guest memory's 64 KiB alignment and 12 ns with 2 MiB alignment, where the kernel uses 2 MiB pages, and a write-watch
+protection change inside such a page works. `ps5_mem.c` `back_units` now backs the 2 MiB-aligned middle of each run
+with 2 MiB pages (`large_pages = 0` turns it off). The fault-ahead window that grows with the run took Torigoth
+Market's faults from 140-150k to 108-131k a minute and its protection changes from 257-296k to 210-254k.
+
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
 pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an
 Argentum run, with 45-75 ms frames after it), and the first-time shader pauses (each new area; reading 10,357 small
@@ -343,11 +352,9 @@ All of these are off unless their file or key is there, and write into `/data/XC
   memory one load per 16 KiB page, mapped with 64 KiB and with 2 MiB alignment (does the kernel give 2 MiB pages, and
   does a write-watch protection change inside one keep working), and times a cache line's round trip between CPUs
   0-1 (one core), 0-2 and 0-6 (one cluster) and 0-8, 0-12 and 2-10 (two clusters) (`layout_check`).
-- **Thread placement:** `cpu_layout = ccx` keeps the game's threads, the replay and the presentation threads on the
-  first CPU cluster (CPUs 0-7, one L3) and the background threads on the second (8-12); `cpu_layout = pin` also gives
-  the render, main and replay threads a core each (`ps5.c` `ps5_cpu_layout_frame`). With `ab = 20` the layout holds
-  in the B blocks of 20 s only, and xc2.log gets a `perf: frame` line every 60 presents for
-  `python3 tools/ab_summary.py xc2.log`. `one_per_core = ab` does the same for one thread per core.
+- **A/B runs:** `ab = 20` switches a setting that takes `ab` as its value (e.g. `one_per_core = ab`) on in every
+  other block of 20 s, and xc2.log gets a `perf: frame` line every 60 presents for
+  `python3 tools/ab_summary.py xc2.log`.
 - **Hang reports:** after 30 s without a present the runtime writes one, the host threads' stacks first.
 - **Frame times:** `xc2.log` has a `frametime:` line a minute (mean, 1 % low, the five worst frames split into shader
   translation, pipeline build, texture upload, replay and fence or present wait) without any key.

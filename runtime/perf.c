@@ -357,14 +357,7 @@ int rt_knob(const char *name, const char *def) {
 // render thread, the guest cores, the job workers) never share a core's execution units with another; "ab" switches
 // it with the A/B blocks. Off by default until measured here; Savage Wind Recomp
 // reported +4-10% from the same rule on an 8-core SMT CPU.
-#ifdef XC2_PS5
-void ps5_cpu_layout_frame(int b);   // runtime/platform/ps5.c: XC2_CPU_LAYOUT
-#endif
-
 static void cpu_placement(void) {
-#ifdef XC2_PS5
-    ps5_cpu_layout_frame(rt_ab());
-#endif
     static int mode = -1, applied = -1;
     static uint64_t all, one;
     if (mode < 0) {

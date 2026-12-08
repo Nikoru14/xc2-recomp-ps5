@@ -330,11 +330,12 @@ the game ran 45.9 and 46.7 fps (1 % low 32.8, 34.5) against 44.7 and 45.3 (33.6,
 as it costs nothing. The fault-ahead window that grows with the run took Torigoth
 Market's faults from 140-150k to 108-131k a minute and its protection changes from 257-296k to 210-254k.
 
-Next, in one build: every PS5 compile has `-mtune=znver2` (instruction scheduling for the console's Zen 2 cores; the
-instruction set stays at the `-march` level), and `ww_eager = 1` (or `ab`, with `ab = 20`) makes a page hot after one
-fault instead of two and lets the fault-ahead window grow to 63 pages: fewer faults and protection changes for more
-pages copied. `mem-check.txt` also times a protection change in CPU-only and in CPU+GPU direct memory, to see whether
-the GPU mapping is what makes one cost ~30 us.
+Every PS5 compile has `-mtune=znver2` (instruction scheduling for the console's Zen 2 cores; the instruction set
+stays at the `-march` level). Tried and dropped: a page hot after one fault instead of two and a fault-ahead window of
+63 pages. In an A/B run in Torigoth Market it took faults from 110-130k to 75-93k a minute but kept 1.0-1.3M pages
+writable instead of 0.8-1.0M, and the copies cost more than the faults saved: 38.3 fps against 42.5 (+10.9 % frame
+time, replay +22.8 %). A protection change costs 28.5 us in CPU-only direct memory and in CPU+GPU direct memory alike
+(`mem-check.txt`), so the GPU mapping is not what makes it slow.
 
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
 pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an

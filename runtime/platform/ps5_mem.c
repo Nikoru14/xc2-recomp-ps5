@@ -58,6 +58,7 @@ typedef struct {
     int64_t phys[GIB / UNIT];   // the unit's direct memory, -1 when not backed
     volatile uint8_t streak[GIB / NP];   // hot pages (plat_mem_written): HOT_FAULTED, and the arm cycles in a row it faulted
     uint8_t skip[GIB / NP];              // hot pages: queries left before the page is armed again
+    uint8_t level[GIB / NP];             // hot pages: how many times in a row the page became hot again
 } Chunk;
 
 static Chunk *volatile chunks[LIMIT / GIB];
@@ -210,6 +211,7 @@ static int reserve_locked(uint64_t addr, uint64_t n, int watch) {
             memset(c->uf, 0, sizeof c->uf);
             memset((void *)c->streak, 0, sizeof c->streak);
             memset(c->skip, 0, sizeof c->skip);
+            memset(c->level, 0, sizeof c->level);
             for (size_t i = 0; i < sizeof c->phys / sizeof *c->phys; i++) c->phys[i] = -1;
             __atomic_store_n(&chunks[g / GIB], c, __ATOMIC_RELEASE);
         }
@@ -416,6 +418,7 @@ static int in_flight(uint64_t p);   // kernel writes in flight, below
 #define HOT_FAULTED 0x80
 #define HOT_AFTER 2
 #define HOT_QUERIES 13
+#define HOT_LEVELS 4   // a page that becomes hot again right away keeps 13, 26, 52, then 104 and 208 queries
 static volatile uint64_t n_hot_kept;
 static volatile uint64_t n_ahead;   // pages disarmed ahead of a forward run (disarm_ahead, below)
 
@@ -452,7 +455,9 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                     c->skip[ix]--;
                     keep = 1;
                 } else if (faults >= HOT_AFTER) {
-                    c->skip[ix] = HOT_QUERIES;
+                    // Written every frame: each time it comes back after its queries, it stays writable twice as long
+                    c->skip[ix] = (uint8_t)(HOT_QUERIES << c->level[ix]);
+                    if (c->level[ix] < HOT_LEVELS) c->level[ix]++;
                     faults = 0;
                     keep = 1;
                 }
@@ -472,6 +477,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
             }
         } else if (reset && s == W_ARMED) {
             c->streak[(p % GIB) / NP] = 0;   // armed and not written since: the run of faults ends
+            c->level[(p % GIB) / NP] = 0;
         }
     }
     if (arm_hi > arm_lo) apply_native(arm_lo, arm_hi);

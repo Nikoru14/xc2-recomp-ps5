@@ -421,6 +421,7 @@ static int in_flight(uint64_t p);   // kernel writes in flight, below
 #define HOT_LEVELS 4   // a page that becomes hot again right away keeps 13, 26, 52, then 104 and 208 queries
 static volatile uint64_t n_hot_kept;
 static volatile uint64_t n_ahead;   // pages disarmed ahead of a forward run (disarm_ahead, below)
+static volatile uint64_t n_ahead_wide;   // faults whose window disarm_ahead widened past AHEAD_PAGES
 
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
@@ -491,13 +492,13 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         if (now >= next_ns) {
             next_ns = now + 60000000000ull;
             uint64_t f = n_watch_faults, ar = n_armed, h = n_hot_kept, pc = n_protect;
-            static uint64_t d0;
-            uint64_t d = n_ahead;
+            static uint64_t d0, w0;
+            uint64_t d = n_ahead, wd = n_ahead_wide;
             fprintf(stderr, "platform: write watch, last 60 s: %llu faults, %llu pages armed, %llu kept writable as "
-                    "hot, %llu disarmed ahead, %llu protection changes\n", (unsigned long long)(f - f0),
-                    (unsigned long long)(ar - a0), (unsigned long long)(h - h0), (unsigned long long)(d - d0),
-                    (unsigned long long)(pc - p0));
-            f0 = f, a0 = ar, h0 = h, p0 = pc, d0 = d;
+                    "hot, %llu disarmed ahead (%llu faults with a widened window), %llu protection changes\n",
+                    (unsigned long long)(f - f0), (unsigned long long)(ar - a0), (unsigned long long)(h - h0),
+                    (unsigned long long)(d - d0), (unsigned long long)(wd - w0), (unsigned long long)(pc - p0));
+            f0 = f, a0 = ar, h0 = h, p0 = pc, d0 = d, w0 = wd;
         }
     }
     if (reset)
@@ -674,15 +675,27 @@ int plat_crash_dump(const char *path, const PlatCrash *c, const uint64_t (*range
 // is a forward run: the next armed pages, up to AHEAD_PAGES of them with the same protection, are disarmed with the
 // same single protection change, and reported written at the next query. A page disarmed that way and not written is
 // copied once for nothing; a page the run then writes costs no fault.
+//
+// The window grows with the run, as a file read-ahead does: a run already longer than AHEAD_PAGES behind the fault
+// gets as many pages ahead as it has behind, up to AHEAD_MAX. In Torigoth Market up to 60 % of the faults still came
+// from forward runs past a window of 7 (stderr.log: ~600k pages disarmed ahead, ~145k faults a minute). A
+// fault and its protection change cost ~36 us and a page copied for nothing ~1.5 us, so a wider window pays while
+// more than one page in twenty of it gets written.
 #define AHEAD_PAGES 7
+#define AHEAD_MAX 31
 
 static void disarm_ahead(uint64_t p) {
     Chunk *c = chunk_of(p);
     if (!c || p < NP || down(p - NP, GIB) != down(p, GIB)) return;
     if (c->np[((p - NP) % GIB) / NP] != W_DIRTY) return;   // not a forward run
+    int behind = 1;   // written pages right behind the fault, in the same GiB
+    for (uint64_t b = p - 2 * NP; behind < AHEAD_MAX && b >= NP && down(b, GIB) == down(p, GIB); b -= NP, behind++)
+        if (c->np[(b % GIB) / NP] != W_DIRTY) break;
+    int window = behind > AHEAD_PAGES ? behind : AHEAD_PAGES;
+    if (window > AHEAD_PAGES) __atomic_add_fetch(&n_ahead_wide, 1, __ATOMIC_RELAXED);
     int prot = native_prot(p);
     uint64_t q = p + NP, end = q;
-    for (int i = 0; i < AHEAD_PAGES && down(q, GIB) == down(p, GIB); i++, q += NP) {
+    for (int i = 0; i < window && down(q, GIB) == down(p, GIB); i++, q += NP) {
         if (!(c->uf[unit_ix(q)] & U_WATCH) || c->phys[unit_ix(q)] < 0) break;
         volatile uint8_t *w = &c->np[(q % GIB) / NP];
         if (*w != W_ARMED) break;

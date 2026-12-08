@@ -86,8 +86,44 @@ extern int (*ps5_main_hook)(int argc, char **argv, char **envp);   // ps5/native
 // every seeded shader is translated through the translator xc2.ini names (the PC's, ps5/kit/xlate_server.ps1) under
 // this console's own cache keys, then each prepared variant's pipeline library is built once. seed-answers.bin is then
 // renamed to seed-answers.done, so the next start plays.
+void ps5_host_stacks(void (*out)(void *ctx, const char *line), void *ctx);   // ps5.c
+
+// A sampling profile of the title's own threads, for stalls that no single hang report explains: with a file
+// stack-sample.txt in the data folder (its number: the interval in ms, default 1000), a thread writes where every
+// thread of ours is (ps5.c ps5_host_stacks: exe offsets, which ~/xc2-ps5/symbols/<label>.elf names) to
+// logs/stacks.log at each interval, with the time since the start.
+static void sample_line(void *ctx, const char *line) { fprintf(ctx, "%s\n", line); }
+
+static void sampler_main(void *arg) {
+    uint32_t ms = (uint32_t)(uintptr_t)arg;
+    char path[512];
+    snprintf(path, sizeof path, "%slogs/stacks.log", ps5_data_dir());
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    uint64_t t0 = plat_now_ns();
+    for (;;) {
+        plat_sleep_ms(ms);
+        fprintf(f, "---- %.1f s\n", (double)(plat_now_ns() - t0) / 1e9);
+        ps5_host_stacks(sample_line, f);
+        fflush(f);
+    }
+}
+
+static void sampler_start(void) {
+    char path[512];
+    snprintf(path, sizeof path, "%sstack-sample.txt", ps5_data_dir());
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    int ms = 0;
+    if (fscanf(f, "%d", &ms) != 1 || ms < 50) ms = 1000;
+    fclose(f);
+    if (plat_thread_new(sampler_main, (void *)(uintptr_t)ms, "stack sampler"))
+        fprintf(stderr, "ps5: sampling the title's threads every %d ms into logs/stacks.log\n", ms);
+}
+
 static int title_main(int argc, char **argv, char **envp) {
     (void)envp;
+    sampler_start();
     char answers[512], programs[512], done[512];
     snprintf(answers, sizeof answers, "%sseed-answers.bin", ps5_data_dir());
     snprintf(programs, sizeof programs, "%sseed-programs.bin", ps5_data_dir());

@@ -63,6 +63,8 @@ icon=()
 [[ -f $install/ps5-icon0.png ]] && icon=(--ps5-icon "$install/ps5-icon0.png")
 # and home-screen art: pic0.dds and pic1.dds in a ps5-art folder of the install folder
 [[ -f $install/ps5-art/pic0.dds ]] && icon+=(--ps5-art "$install/ps5-art")
+# XC2_PS5_LTO=1: ThinLTO over the game's code (build_game.py --ps5-lto), being measured on the console
+if [[ ${XC2_PS5_LTO:-0} == 1 ]]; then icon+=(--ps5-lto); fi
 "$py" tools/build_game.py --target ps5 --version "$version" --exefs "$install/exefs" --romfs "$install/romfs" \
     --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label" "${icon[@]}"
 

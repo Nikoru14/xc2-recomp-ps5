@@ -478,6 +478,9 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         } else if (reset && s == W_ARMED) {
             c->streak[(p % GIB) / NP] = 0;   // armed and not written since: the run of faults ends
             c->level[(p % GIB) / NP] = 0;
+            // Already read-only: protecting it again changes nothing, so a run of pages to arm goes on over it instead
+            // of ending here and costing another protection change (~30 us on the console) for the pages after it
+            if (arm_hi == p && arm_hi > arm_lo) arm_hi = p + NP;
         }
     }
     if (arm_hi > arm_lo) apply_native(arm_lo, arm_hi);

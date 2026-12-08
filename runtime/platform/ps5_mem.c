@@ -56,6 +56,8 @@ typedef struct {
     volatile uint8_t np[GIB / NP];
     uint8_t uf[GIB / UNIT];
     int64_t phys[GIB / UNIT];   // the unit's direct memory, -1 when not backed
+    volatile uint8_t streak[GIB / NP];   // hot pages (plat_mem_written): HOT_FAULTED, and the arm cycles in a row it faulted
+    uint8_t skip[GIB / NP];              // hot pages: queries left before the page is armed again
 } Chunk;
 
 static Chunk *volatile chunks[LIMIT / GIB];
@@ -206,6 +208,8 @@ static int reserve_locked(uint64_t addr, uint64_t n, int watch) {
             memset(c->gp, PS_FREE, sizeof c->gp);
             memset((void *)c->np, W_UNTRACKED, sizeof c->np);
             memset(c->uf, 0, sizeof c->uf);
+            memset((void *)c->streak, 0, sizeof c->streak);
+            memset(c->skip, 0, sizeof c->skip);
             for (size_t i = 0; i < sizeof c->phys / sizeof *c->phys; i++) c->phys[i] = -1;
             __atomic_store_n(&chunks[g / GIB], c, __ATOMIC_RELEASE);
         }
@@ -403,6 +407,17 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
 
 static int in_flight(uint64_t p);   // kernel writes in flight, below
 
+// Hot pages. The render thread writes the same buffers every frame, so most armed pages fault again right after the
+// next query; on the console a fault and its protection change cost ~36 us, and stack samples in a town put the render
+// thread in mprotect for 30-40 % of its time. A page that faulted in HOT_AFTER arm cycles in a row is left writable and
+// reported written for the next HOT_QUERIES queries, then armed again (the same remedy as mkw-pit-stop's MKW_PW_HOT,
+// docs/ps5/ps5.md "Write watch"; written here from that description). A page left writable is always reported, so no
+// write is missed; what it costs is the copies of pages the game stopped writing, for at most HOT_QUERIES queries.
+#define HOT_FAULTED 0x80
+#define HOT_AFTER 2
+#define HOT_QUERIES 13
+static volatile uint64_t n_hot_kept;
+
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     uint64_t a = down(addr, NP), e = up(addr + n, NP);
@@ -426,7 +441,24 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         if (written) {
             for (uint64_t g = p; g < p + NP; g += GP)
                 if (g >= addr && g < addr + n && *gp_of(g) >= PS_NONE) pages[got++] = g;
-            if (reset && !in_flight(p)) {
+            uint64_t ix = (p % GIB) / NP;
+            uint8_t st = c->streak[ix];
+            int faults = st & HOT_FAULTED ? (st & 0x7f) + 1 : 0;   // a write that faulted since the last arm
+            if (faults > 0x7f) faults = 0x7f;
+            int keep = 0;
+            if (reset) {
+                if (c->skip[ix]) {
+                    c->skip[ix]--;
+                    keep = 1;
+                } else if (faults >= HOT_AFTER) {
+                    c->skip[ix] = HOT_QUERIES;
+                    faults = 0;
+                    keep = 1;
+                }
+                c->streak[ix] = (uint8_t)faults;
+                if (keep) __atomic_add_fetch(&n_hot_kept, 1, __ATOMIC_RELAXED);
+            }
+            if (reset && !keep && !in_flight(p)) {
                 // ARMING first: a write between now and the protection change is in what the caller reads next;
                 // one after it faults, sets DIRTY, and the switch to ARMED below then fails, keeping it reported
                 __atomic_store_n(w, W_ARMING, __ATOMIC_RELEASE);
@@ -437,9 +469,24 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                 arm_hi = p + NP;
                 __atomic_add_fetch(&n_armed, 1, __ATOMIC_RELAXED);
             }
+        } else if (reset && s == W_ARMED) {
+            c->streak[(p % GIB) / NP] = 0;   // armed and not written since: the run of faults ends
         }
     }
     if (arm_hi > arm_lo) apply_native(arm_lo, arm_hi);
+    if (reset) {   // the watch's cost, into stderr.log once a minute
+        static uint64_t next_ns, f0, a0, h0, p0;
+        uint64_t now = plat_now_ns();
+        if (!next_ns) next_ns = now + 60000000000ull;
+        if (now >= next_ns) {
+            next_ns = now + 60000000000ull;
+            uint64_t f = n_watch_faults, ar = n_armed, h = n_hot_kept, pc = n_protect;
+            fprintf(stderr, "platform: write watch, last 60 s: %llu faults, %llu pages armed, %llu kept writable as "
+                    "hot, %llu protection changes\n", (unsigned long long)(f - f0), (unsigned long long)(ar - a0),
+                    (unsigned long long)(h - h0), (unsigned long long)(pc - p0));
+            f0 = f, a0 = ar, h0 = h, p0 = pc;
+        }
+    }
     if (reset)
         for (uint64_t p = a; p < e; p += NP) {
             Chunk *c = chunk_of(p);
@@ -621,6 +668,8 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     }
     if ((sig == SIGSEGV || sig == SIGBUS) && (err & 2)) {
         if (disarm(down(addr, NP))) {
+            Chunk *hc = chunk_of(down(addr, NP));
+            if (hc) hc->streak[(down(addr, NP) % GIB) / NP] |= HOT_FAULTED;   // a byte store, as the page states
             __atomic_add_fetch(&n_watch_faults, 1, __ATOMIC_RELAXED);
             return;
         }

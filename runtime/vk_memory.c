@@ -521,7 +521,9 @@ static void vram_log(uint64_t frame);
 
 void vk_mem_census(uint64_t frame) {
     static uint64_t window_start;
-    if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
+    // Every 600 frames with XC2_TRACE=perf, else every 3600 (about a minute): a long session's device-local memory
+    // grows (on the PS5 past the 8 GiB heap, where pools' mirrors went to host memory), and perf is too heavy there
+    if (frame && frame % ((rt_trace & RT_TRACE_PERF) ? 600 : 3600) == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_PERF) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
         mirror_log(frame), shadow_log(frame);   // mirror_log also logs the write-watch line
@@ -3060,12 +3062,17 @@ static void vram_log(uint64_t frame) {
     VkTexCensus t;
     vk_texture_census(&t);
     const double M = 1048576.0;
-    rt_log("mem: vram frame %llu: vma %llu blocks %.0f MiB, %llu allocations %.0f MiB; textures live %llu (own memory %llu, "
-           "%.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB; releases pending %d",
-           (unsigned long long)frame, (unsigned long long)blocks, block_bytes / M, (unsigned long long)allocs,
-           alloc_bytes / M, (unsigned long long)t.live, (unsigned long long)t.own_live, t.bytes_live / M,
-           (unsigned long long)t.released, (unsigned long long)t.own_released, t.bytes_released / M, (long long)m_live_n,
-           m_live_bytes / M, dead_pending());
+    uint64_t used = 0, budget = 0;
+    int exact = 0;
+    vk_mem_vram(&used, &budget, &exact);   // the driver's own count where it has VK_EXT_memory_budget
+    rt_log("mem: vram frame %llu: %s %.0f of %.0f MiB; vma %llu blocks %.0f MiB, %llu allocations %.0f MiB; textures live "
+           "%llu (own memory %llu, %.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB, in host "
+           "memory %lld %.0f MiB; releases pending %d",
+           (unsigned long long)frame, exact ? "driver" : "vma", used / M, budget / M, (unsigned long long)blocks,
+           block_bytes / M, (unsigned long long)allocs, alloc_bytes / M, (unsigned long long)t.live,
+           (unsigned long long)t.own_live, t.bytes_live / M, (unsigned long long)t.released,
+           (unsigned long long)t.own_released, t.bytes_released / M, (long long)m_live_n, m_live_bytes / M,
+           (long long)m_host_n, m_host_bytes / M, dead_pending());
 }
 
 // Device class: INTEGRATED -> uma; a discrete GPU with a DEVICE_LOCAL heap of 1 GiB or more beside a

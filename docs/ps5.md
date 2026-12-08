@@ -1,9 +1,13 @@
 # PS5 port: notes and open items
 
-Work in progress on a native PS5 (jailbroken, homebrew title) build of XC2 Recomp. Nothing here is confirmed on a
-console yet unless it says so. No PS5 build that contains game code is ever published: the public part is a kit (the
-runtime compiled for PS5, the PS5 platform layer, link and package scripts), and each player builds the title from
-their own game files.
+Work in progress on a native PS5 (jailbroken, homebrew title) build of XC2 Recomp. No PS5 build that contains game
+code is ever published: the public part is a kit (the runtime compiled for PS5, the PS5 platform layer, link and
+package scripts), and each player builds the title from their own game files.
+
+**State (8/12/2026, firmware 13.59, build `XC2PS5-test-hotlevels`):** the game boots, loads a save and plays. In the
+world it runs at 48-56 fps (1 % low about 35) with the frame limit at 60, Torigoth's Rumbletum Canteen included; no
+freezes, no texture pop-in. Cutscenes run at 30 fps as on PC. The GPU is busy about 7 ms a frame: what is left is CPU
+work on three threads (see "Performance on the console").
 
 ## Other static recompilations already running on the PS5
 
@@ -63,6 +67,10 @@ Only mkw-pit-stop's code may be copied into the MIT runtime. Everything else is 
   `mprotect` is ~44 us whatever its size (29-33 us in probe-1), so batch runs of pages into one call; a page that faults two arm cycles in
   a row stays writable for a while (`MKW_PW_HOT`). The fault handler must not take locks the faulting code may hold
   (mkw `fault_guard.c`, run 25 hang).
+- XC2 keeps its mirror mode on the PS5 (`mem: mode mirror`, chosen by `vk_memory.c` for 12 GB of UMA memory): the replay
+  runs on its own thread a frame behind, which needs submit-time copies, which need the write watch. `memory = import`
+  was measured in Torigoth: 32-41 fps against 48-57 in mirror mode, because the replay then runs on the game's render
+  thread (`XC2_REPLAY_ASYNC` auto). The watch's cost is cut instead (below).
 
 ### Threads and preemption
 
@@ -209,12 +217,107 @@ a title and started on the console without game files (`XC2PS5-probe-4`).
 
 ## Playing on the console
 
-- The settings menu opens with the touchpad click and Options together (the Switch's Minus and Plus, which open it
-  on PC too); the D-pad or the left stick moves, Cross selects, Circle goes back, L1 and R1 switch tabs.
-- Writes to `/data` can block for 100 ms and more. The log (`logs/xc2.log`) and stderr (`logs/stderr.log`, through a
-  pipe) are written by a thread of their own (`platform/ps5.c` `ps5_log_write`, `platform/ps5_title.c`
-  `stderr_start`); before that, the render thread spent a third of its time in log writes, and RADV's statistics line,
-  printed to stderr every 10 s under its submit lock, made a 130-170 ms frame each time.
+### Building and installing (the player's PC, WSL2)
+
+```sh
+git -C ~/xc2-recomp-ps5 pull
+bash ~/xc2-recomp-ps5/ps5/kit/build_title_wsl.sh "/mnt/c/<XC2 Recomp install>" XC2PS5-<label>
+```
+
+The script sets up the toolchain in `~/xc2-ps5` on its first run, rebuilds the PS5 libraries when `build_deps.sh`,
+`ps5/sdl`, `ps5/platform` or `ps5/patches` change, and writes `<install>/ps5/`: the title folder `PPSA94038` (its
+`eboot.bin` goes to `/data/homebrew/PPSA94038/`) and the files for `/data/XC2/`. The symbols of each build are kept as
+`~/xc2-ps5/symbols/<label>.elf`, for reading crash reports and stack samples. Saves: the console's account has its own
+folder under `/data/XC2/profile/save/`; copy a PC save's files there to continue it.
+
+### Shaders
+
+Start `ps5/kit/xlate_server.ps1` on the PC (PowerShell, `-Translator <path to xc2_xlate.exe>`); it prints the `xlate`
+and `xlate_id` lines for `/data/XC2/xc2.ini`. The first start with the seed files in `/data/XC2/` prepares every
+shader (see "Shaders" above); later starts translate only what play meets that the cache lacks, through the same
+server. Without the server running, a new shader's draw is skipped: the connection gives up after 2 s and is not
+tried again for 20 s (`ps5.c` `connect_within`).
+
+### xc2.ini on the console
+
+The keys used so far, besides `xlate` and `xlate_id`: `xlate_procs = 6` (translations in parallel), `vram_headroom = 0`
+(the 8 GiB device-local heap is the console's own memory: without it, the mirror of the largest pool fell back to host
+memory), and the frame limit at 60 (the display is 60 Hz) from the menu. For measuring only: `trace = sched` (light)
+and `trace = perf` (heavy: GPU timestamps on every pass, the game slows to a crawl).
+
+### The settings menu
+
+Touchpad click and Options together (the Switch's Minus and Plus, which open it on PC too). The D-pad or the left
+stick moves, Cross selects, Circle goes back, L1 and R1 switch tabs.
+
+## Performance on the console
+
+How the freezes and the low frame rate were found and fixed, in order. Every step was measured on the console with
+the tools in "Diagnostics" below.
+
+1. **Lost wakes.** `_umtx_op` private word waits on firmware 13.59 sometimes missed their wake, and a thread slept
+   until something else woke it: seconds-long stalls. `ps5.c` `word_wait` parks on 64 hashed pthread mutex and
+   condition-variable buckets instead, every sleep is bounded (`word_wait_bounded`, 20 ms, logging "a lost wake,
+   recovered"), and RADV's own `_umtx_op` calls are wrapped the same way (`ps5/platform/libc_extras.c`,
+   `--wrap=_umtx_op` in `link-title.sh`).
+2. **Kernel reads into watched pages.** `read(2)` into a page the write watch armed fails with `EFAULT` instead of
+   faulting. `plat_file_pread` registers its buffer as a kernel write in flight (`ps5_mem_write_begin`, taken under
+   `vm_lock` so a query cannot arm a page between its check and its protection change) and retries after an `EFAULT`.
+   The race ended the game on the title screen with "RomFS read failure" before.
+3. **Log writes (the freezes).** Writes to `/data` block for 100 ms and more. Stack samples put the render thread
+   (guest `0x1003`) inside `rt_log` for 38 % of a run and the main thread for 8-20 %, some lines logged holding the
+   kernel's lock, so one slow write stopped every guest thread: freezes of 10-80 s, 1-5 fps. The log file and stderr
+   are now written by a thread of their own (`ps5.c` `ps5_log_write`, a 4 MiB queue drained before the title closes;
+   `ps5_title.c` `stderr_start`, stderr as a stream on a pipe, as a title may not `dup2` onto descriptor 2). RADV's
+   winsys prints its submission statistics to stderr every 10 s holding its submit lock, which had made a 130-170 ms
+   frame every 10 s. Result: 4 fps to 50 fps.
+4. **Write-watch faults.** In a town the render thread spent about 31 % of its time in the protection change of a
+   write-watch fault (~36 us each) and 8 % arming pages again. Three changes in `ps5_mem.c`:
+   - hot pages: a page that faulted in two arm cycles in a row stays writable and is reported written for 13 queries,
+     then 26, 52, 104 and 208 each time it turns hot again straight away (`HOT_*`; mkw-pit-stop's `MKW_PW_HOT`, written
+     from its description);
+   - fault-ahead: a fault on a page whose predecessor was written since its last arm disarms the next seven armed
+     pages in the same protection change (`disarm_ahead`), for ring buffers filled forward;
+   - once a minute stderr.log counts faults, pages armed, pages kept as hot, pages disarmed ahead and protection
+     changes.
+
+   Faults fell from 700k-1M a minute to 135-245k, the render thread's share in `mprotect` from about 40 % to 12 %,
+   and Torigoth went from 25-38 fps to 48-56 fps (1 % low 13-17 to about 35).
+
+What was measured and ruled out on the way: guest memory mapped for the GPU is as fast for the CPU as the title heap
+(12.5 GB/s, 130 ns a dependent load, 5.2 ns an uncontended lock, `mem-check.txt`); the CPU runs at its full clock
+(1.16 ns a dependent multiply-add) and the compiler's emulated thread-local storage costs 0.6 ns an access; shaders
+and pipelines are all prepared; the main thread's 95 % in the game's job wait (`main+0x6df19c`) is the same on PC;
+asynchronous preemption must stay on (without it the game stops before its first frame); `free_cores = 1` changes
+nothing and got stuck loading a save; `memory = import` is slower (above).
+
+Where the time goes now (Torigoth, 52 fps, about 19 ms a frame): the render thread runs 50-63 % of the time (12 % of
+it in protection changes), the replay thread 53 % (two thirds of that in per-draw setup, `prepare_draw_once`; the
+overlay's "GPU frame prep" is 16-17 ms), the main thread 67-75 % (mostly the job wait), the GPU about 7 ms. No thread
+is saturated: the frame is the chain of main, render and replay handing over to each other. Next candidates: the
+remaining protection changes, the replay's per-draw work (RADV allocates in `CmdBindVertexBuffers2`), and how the three
+threads overlap.
+
+## Diagnostics
+
+All of these are off unless their file or key is there, and write into `/data/XC2/logs/`.
+
+- **Stack samples:** `/data/XC2/stack-sample.txt` holding an interval in ms (e.g. `200`) makes a thread write every
+  thread's stack into `logs/stacks.log` at that interval (`ps5_title.c` `sampler_main`, `ps5.c` `ps5_host_stacks`:
+  SIGUSR2 and a frame-pointer walk). Guest threads are named `guest <handle>` (the render thread is `guest 1003`).
+  `ps5/tools/stack_profile.py stacks.log <symbols.elf> [--thread "guest 1003#0" ...]` summarises them: per thread the
+  share of waiting and running and the innermost frames, the game functions met, a timeline, and with `--thread` the
+  share of samples each function appears in and the most common whole stacks. Signal frames end the walk: a bare
+  `lib 0x80000084c` is `mprotect` called from the fault handler.
+- **Scheduler log:** `trace = sched` in `xc2.ini`: every 120 frames, per guest thread, the share of time running,
+  waiting for a virtual core, in host calls, sleeping and waiting on each kind of object, and what the render and main
+  threads waited on most.
+- **Memory and CPU check:** an empty `/data/XC2/mem-check.txt` times, at start, sequential reads, dependent loads and
+  an uncontended lock in the title heap, CPU-only direct memory and guest-style direct memory, plus a dependent
+  multiply-add chain and a thread-local access (`ps5_title.c` `mem_check`), into stderr.log.
+- **Hang reports:** after 30 s without a present the runtime writes one, the host threads' stacks first.
+- **Frame times:** `xc2.log` has a `frametime:` line a minute (mean, 1 % low, the five worst frames split into shader
+  translation, pipeline build, texture upload, replay and fence or present wait) without any key.
 
 ## Title
 
@@ -229,16 +332,17 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
 ## Plan
 
 1. ~~Probe title `XC2PS5-probe-1`~~ (done, results above).
-2. `runtime/platform/ps5.c` and `ps5_mem.c` (written; `ps5.h` is what the title glue calls). Guest memory is direct
-   memory backed per 64 KiB unit and cleared when backed or decommitted; native protection per 16 KiB page is the most
-   permissive of its four guest pages; reservations below `PS5_GUEST_SEARCH_FLOOR` (`0x5000000000`) are refused, so
-   mem_init's search puts the stack and heap block and the alias region above RADV's busy range; the write watch is by
-   protection (untracked pages count as written until a reset arms them; `plat_file_pread` disarms its buffer first);
-   `plat_intr_*` by SIGUSR1 as on Linux; locks on `_umtx_op`; the clock is the TSC; no child processes, restart,
-   library loading or file mapping; `plat_fs_link` fails (no `link()` for a title), and fs_host.c copies instead.
-   `XC2PS5-probe-2` (`-DXC2_PS5_PROBE=platform`) runs them on the console.
-3. `tools/build_game.py --target ps5`, third-party libraries for PS5, the kit.
-4. First boot.
+2. ~~`runtime/platform/ps5.c` and `ps5_mem.c`~~ (done). Guest memory is direct memory backed per 64 KiB unit and
+   cleared when backed or decommitted; native protection per 16 KiB page is the most permissive of its four guest
+   pages; reservations below `PS5_GUEST_SEARCH_FLOOR` (`0x5000000000`) are refused, so mem_init's search puts the stack
+   and heap block and the alias region above RADV's busy range; the write watch is by protection, with hot pages and
+   fault-ahead; `plat_intr_*` by SIGUSR1 as on Linux; locks park on pthread condition variables (above); the clock is
+   the TSC; no child processes except `tcp://` connections, no restart, library loading or file mapping;
+   `plat_fs_link` fails (no `link()` for a title), and fs_host.c copies instead.
+3. ~~`tools/build_game.py --target ps5`, third-party libraries for PS5, the kit~~ (done; `ps5/kit/`).
+4. ~~First boot, save, play~~ (done).
+5. 60 fps in towns (see "Performance on the console").
+6. Shaders without a PC: ship the prepared cache as one packed file in the player's title.
 
 ## Open items
 
@@ -250,6 +354,12 @@ and `ps5/probe/CMakeLists.txt` for the build. It writes `/data/XC2/probe/probe.l
       now get direct-memory stacks that grow on demand (`ps5_stack_alloc`); probe-3 checks.
 - [x] The runtime calls Vulkan functions directly: `ps5_vk_dispatch.c`, generated by `tools/ps5_build.py`.
 - [ ] The local time zone: the title's `localtime_r` gave UTC (probe-2, `tz west 0`).
+- [x] Freezes and stalls (lost wakes, log writes, kernel reads into watched pages): fixed, see "Performance on the
+      console".
+- [ ] 60 fps in towns: 48-56 now.
+- [ ] Reading 9,531 shader use masks takes 8-12 s on a background thread at start (small files on `/data`); pack them.
+- [ ] Rumble: the pad driver opens rumble mode 0; check it is felt.
 - [ ] Probe-2 stopped logging after "== the rest" (flexible memory was exhausted by then); probe-3 repeats it.
 - [ ] How many page-table units does XC2's guest use at peak?
-- [ ] Measure asynchronous preemption under load in the real runtime.
+- [x] Measure asynchronous preemption under load in the real runtime: needed (the game stops before its first frame
+      without it), and cheap (about 100 interruptions in 14,000 frames).

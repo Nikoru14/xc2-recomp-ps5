@@ -63,8 +63,6 @@ icon=()
 [[ -f $install/ps5-icon0.png ]] && icon=(--ps5-icon "$install/ps5-icon0.png")
 # and home-screen art: pic0.dds and pic1.dds in a ps5-art folder of the install folder
 [[ -f $install/ps5-art/pic0.dds ]] && icon+=(--ps5-art "$install/ps5-art")
-# XC2_PS5_LTO=1: ThinLTO over the game's code (build_game.py --ps5-lto), being measured on the console
-if [[ ${XC2_PS5_LTO:-0} == 1 ]]; then icon+=(--ps5-lto); fi
 # Profile-guided optimization (docs/ps5.md): XC2_PS5_PGO_GENERATE=1 makes a profiling build that writes
 # /data/XC2/logs/xc2.profraw while it is played; XC2_PS5_PGO_USE=<file>.profdata (llvm-profdata merge of that file)
 # compiles the game's code with the profile. Without either, $work/xc2.profdata is used when it is there (the profile
@@ -76,6 +74,12 @@ if [[ -z $pgo_use && ${XC2_PS5_PGO_GENERATE:-0} != 1 && -f $work/xc2.profdata ]]
 fi
 if [[ ${XC2_PS5_PGO_GENERATE:-0} == 1 ]]; then icon+=(--pgo-generate)
 elif [[ -n $pgo_use && $pgo_use != none ]]; then icon+=(--pgo-use "$pgo_use"); fi
+# ThinLTO over the game's code (build_game.py --ps5-lto): with a profile it is on unless XC2_PS5_LTO=0 (docs/ps5.md:
+# with the profile it gained about 1 fps and a third fewer slow frames; alone it gained nothing); XC2_PS5_LTO=1 turns it
+# on without one
+lto=${XC2_PS5_LTO:-}
+if [[ -z $lto && -n $pgo_use && $pgo_use != none && ${XC2_PS5_PGO_GENERATE:-0} != 1 ]]; then lto=1; fi
+if [[ $lto == 1 ]]; then icon+=(--ps5-lto); fi
 "$py" tools/build_game.py --target ps5 --version "$version" --exefs "$install/exefs" --romfs "$install/romfs" \
     --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label" "${icon[@]}"
 

@@ -366,6 +366,11 @@ Measured in Torigoth Market (a profile of about 20 minutes of mixed play): 51.1,
 about +9 %, and less than half the frames over 25 ms. The lifted code grew from 63.4 to 65.8 MiB (inlining by the
 counts).
 
+With ThinLTO on top (`--ps5-lto`, on by default in `build_title_wsl.sh` when a profile is used; `XC2_PS5_LTO=0` turns
+it off): 51.3 and 50.5 fps (1 % low 36.7, 37.0; 93 and 98 frames over 25 ms), and 53.5 (40.4; 20) in a quieter
+minute, against 48.9-51.1 (35.7-36.4; 111-160) with the profile alone: about 1 fps more and a third fewer slow frames.
+ThinLTO without a profile had gained nothing. The lifted code grows to 79.7 MiB.
+
 `ps5/native/ps5-pie.ld` places the profile sections with defined bounds (`__llvm_prf_names` in the read-only
 segment, which `ps5-native-tool` requires); the profiling pass makes each object ask for the SDK's
 `libclang_rt.profile_nosubmission.a`, so that link passes `--no-dependent-libraries`.

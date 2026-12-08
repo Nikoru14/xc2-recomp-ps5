@@ -792,6 +792,122 @@ int plat_file_write(const char *path, const void *data, size_t n) {
     return close(fd) == 0 && ok;
 }
 
+// ---- log writes off the calling thread
+// A write to /data can block for many milliseconds, and the log is written from every thread, the render thread and
+// threads holding the kernel's lock among them (stack samples: the render thread inside rt_log for 38 % of a run). The
+// log file (plat_append_write) and main.c's stderr copy (ps5_log_write) go into a 4 MiB queue of records, fd + length
+// + bytes, that one thread writes out in order. A record that does not fit is written by the caller, as before. The
+// queue is drained before the title closes (plat_exit).
+#define LOGQ_BYTES (4u << 20)
+static uint8_t *logq_buf;
+static size_t logq_head, logq_tail;   // bytes queued: tail - head (both run on; index modulo LOGQ_BYTES)
+static volatile int logq_busy;         // the writer holds records taken from the queue
+static pthread_mutex_t logq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t logq_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t logq_once = PTHREAD_ONCE_INIT;
+static int logq_on;
+
+static void logq_copy_in(const void *p, size_t n) {
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n;) {
+        size_t pos = (logq_tail + i) % LOGQ_BYTES, k = n - i < LOGQ_BYTES - pos ? n - i : LOGQ_BYTES - pos;
+        memcpy(logq_buf + pos, b + i, k);
+        i += k;
+    }
+    logq_tail += n;
+}
+
+static void logq_copy_out(void *p, size_t n) {
+    uint8_t *b = p;
+    for (size_t i = 0; i < n;) {
+        size_t pos = (logq_head + i) % LOGQ_BYTES, k = n - i < LOGQ_BYTES - pos ? n - i : LOGQ_BYTES - pos;
+        memcpy(b + i, logq_buf + pos, k);
+        i += k;
+    }
+    logq_head += n;
+}
+
+static void *logq_main(void *arg) {
+    (void)arg;
+    pthread_set_name_np(pthread_self(), "log writer");
+    static uint8_t batch[256 << 10];
+    for (;;) {
+        pthread_mutex_lock(&logq_lock);
+        while (logq_tail == logq_head) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50000000;   // a bounded wait: a lost wake costs 50 ms of latency, not the log
+            if (ts.tv_nsec >= 1000000000) ts.tv_sec++, ts.tv_nsec -= 1000000000;
+            pthread_cond_timedwait(&logq_cond, &logq_lock, &ts);
+        }
+        // Whole records, up to the batch's size (a record larger than it was written by its caller)
+        size_t got = 0;
+        while (logq_tail - logq_head >= 8) {
+            uint32_t hdr[2];
+            size_t h0 = logq_head;
+            logq_copy_out(hdr, 8);
+            if (got + 8 + hdr[1] > sizeof batch) {
+                logq_head = h0;
+                break;
+            }
+            memcpy(batch + got, hdr, 8);
+            logq_copy_out(batch + got + 8, hdr[1]);
+            got += 8 + hdr[1];
+        }
+        logq_busy = 1;
+        pthread_mutex_unlock(&logq_lock);
+        for (size_t i = 0; i < got;) {
+            uint32_t hdr[2];
+            memcpy(hdr, batch + i, 8);
+            write_all((int)hdr[0], batch + i + 8, hdr[1]);
+            i += 8 + hdr[1];
+        }
+        logq_busy = 0;
+    }
+    return NULL;
+}
+
+static void logq_start(void) {
+    logq_buf = malloc(LOGQ_BYTES);
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    logq_on = logq_buf && !pthread_create(&t, &a, logq_main, NULL);
+    pthread_attr_destroy(&a);
+}
+
+void ps5_log_write(int fd, const void *p, size_t n) {
+    if (!n) return;
+    pthread_once(&logq_once, logq_start);
+    if (logq_on && n <= (64u << 10)) {
+        pthread_mutex_lock(&logq_lock);
+        if (LOGQ_BYTES - (logq_tail - logq_head) >= 8 + n) {
+            uint32_t hdr[2] = {(uint32_t)fd, (uint32_t)n};
+            logq_copy_in(hdr, 8);
+            logq_copy_in(p, n);
+            pthread_cond_signal(&logq_cond);
+            pthread_mutex_unlock(&logq_lock);
+            return;
+        }
+        pthread_mutex_unlock(&logq_lock);
+    }
+    write_all(fd, p, n);   // no writer, a record too large, or a full queue
+}
+
+// Waits until the writer has written everything queued, for at most 2 s.
+static void logq_drain(void) {
+    if (!logq_on) return;
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&logq_lock);
+        int empty = logq_tail == logq_head;
+        pthread_cond_signal(&logq_cond);
+        pthread_mutex_unlock(&logq_lock);
+        if (empty && !logq_busy) return;
+        usleep(1000);
+    }
+}
+
 PlatAppend *plat_append_open(const char *path) {
     ABS(path);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
@@ -799,11 +915,8 @@ PlatAppend *plat_append_open(const char *path) {
 }
 
 int plat_append_write(PlatAppend *f, const void *data, size_t n) {
-    int fd = (int)(intptr_t)f - 1;
-    ssize_t k;
-    do k = write(fd, data, n);
-    while (k < 0 && errno == EINTR);
-    return k == (ssize_t)n;
+    ps5_log_write((int)(intptr_t)f - 1, data, n);
+    return 1;
 }
 
 static void sync_dir_of(const char *path) {
@@ -1136,6 +1249,7 @@ int plat_stderr_path(char *out, size_t cap) {
 
 // A title must not exit(): the shell closes it (SIGSYS dialog otherwise, as the PS2 ports found).
 void plat_exit(int code) {
+    logq_drain();
     fprintf(stderr, "platform: closing the title (status %d)\n", code);
     fflush(stdout);
     fflush(stderr);

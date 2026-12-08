@@ -895,6 +895,15 @@ void ps5_log_write(int fd, const void *p, size_t n) {
     write_all(fd, p, n);   // no writer, a record too large, or a full queue
 }
 
+// The stderr log file (ps5_title.c stderr_start), for main.c's copy of the log; -1 while stderr is the file itself.
+static int stderr_log_fd = -1;
+void ps5_set_stderr_log_fd(int fd) { stderr_log_fd = fd; }
+
+void ps5_log_stderr(const void *p, size_t n) {
+    if (stderr_log_fd >= 0) ps5_log_write(stderr_log_fd, p, n);
+    else fwrite(p, 1, n, stderr);
+}
+
 // Waits until the writer has written everything queued, for at most 2 s.
 static void logq_drain(void) {
     if (!logq_on) return;

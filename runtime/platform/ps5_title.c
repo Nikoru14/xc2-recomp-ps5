@@ -5,6 +5,7 @@
 //
 // SPDX-License-Identifier: MIT
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,51 @@ static void early_crash(const PlatCrash *c) {
 }
 
 // Before every other constructor: what they read (the data folder, the settings' defaults) is set first.
+// ---- stderr through a pipe
+// stderr was logs/stderr.log itself, unbuffered, so every fprintf(stderr) was a write to /data on the thread that made
+// it, and the console's /data writes can block for 100 ms and more. RADV's winsys prints its submission statistics to
+// stderr every 10 s while it holds the submit lock (radv_ps5_cs.c radv_ps5_note_submission): a 130-170 ms frame every
+// 10 s. stderr is now a line-buffered stream on a pipe; a thread reads the pipe and hands the bytes to the queued log
+// writer (ps5.c ps5_log_write). A title may not dup2 onto descriptor 2 (PS5_PayloadSDK platform/src/klog.c), so the
+// stream is replaced, not the descriptor: whatever writes through stderr goes to the pipe. Falls back to the file
+// itself when the pipe or the thread cannot be made.
+void ps5_log_write(int fd, const void *p, size_t n);   // ps5.c
+void ps5_set_stderr_log_fd(int fd);                     // ps5.c
+static int stderr_pipe_rd = -1, stderr_file_fd = -1;
+
+static void *stderr_reader(void *arg) {
+    (void)arg;
+    char buf[16384];
+    for (;;) {
+        ssize_t k = read(stderr_pipe_rd, buf, sizeof buf);
+        if (k > 0) ps5_log_write(stderr_file_fd, buf, (size_t)k);
+        else if (k == 0) return NULL;
+    }
+}
+
+static int stderr_start(const char *path) {
+    stderr_file_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (stderr_file_fd < 0) return 0;
+    int ends[2];
+    if (pipe(ends)) {
+        close(stderr_file_fd);
+        return 0;
+    }
+    stderr_pipe_rd = ends[0];
+    pthread_t t;
+    FILE *f = NULL;
+    if (pthread_create(&t, NULL, stderr_reader, NULL) || !(f = fdopen(ends[1], "w"))) {
+        close(ends[0]), close(ends[1]), close(stderr_file_fd);   // a reader started on a closed pipe ends at once
+        return 0;
+    }
+    pthread_detach(t);
+    setvbuf(f, NULL, _IOLBF, 0);
+    fflush(stderr);
+    stderr = f;
+    ps5_set_stderr_log_fd(stderr_file_fd);
+    return 1;
+}
+
 __attribute__((constructor(101))) static void ps5_title_start(void) {
     sceSystemServiceHideSplashScreen();
     const char *dir = writable("/data/XC2/") ? "/data/XC2/" : writable("/download0/XC2/") ? "/download0/XC2/" : NULL;
@@ -67,7 +113,7 @@ __attribute__((constructor(101))) static void ps5_title_start(void) {
     snprintf(path, sizeof path, "%slogs", ps5_data_dir());
     plat_file_mkdir_p(path);
     snprintf(path, sizeof path, "%slogs/stderr.log", ps5_data_dir());
-    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    if (!stderr_start(path) && freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "ps5: %s starting, data folder %s\n", XC2_PS5_BUILD_LABEL, ps5_data_dir());
     plat_crash_hook(early_crash);
     // RADV's compiled pipelines between launches (its default, /app0/radv-shader-cache, is read-only)

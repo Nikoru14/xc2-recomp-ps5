@@ -65,8 +65,8 @@ static uint64_t g_log_bytes;
 #ifdef XC2_PS5
 // The console's writes to /data can block for many milliseconds, on whatever thread logs (some log holding the
 // kernel's lock): its stderr copy goes through the queued writer that also takes plat_append_write (platform/ps5.c)
-void ps5_log_write(int fd, const void *p, size_t n);
-#define LOG_STDERR(p, n) ps5_log_write(2, p, n)
+void ps5_log_stderr(const void *p, size_t n);
+#define LOG_STDERR(p, n) ps5_log_stderr(p, n)
 #else
 #define LOG_STDERR(p, n) fwrite(p, 1, n, stderr)
 #endif

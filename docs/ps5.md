@@ -207,6 +207,15 @@ What differs from the Linux build:
 `tools/ps5_fake_lift.py` writes a lift with no game in it (one empty function), so the whole runtime can be built into
 a title and started on the console without game files (`XC2PS5-probe-4`).
 
+## Playing on the console
+
+- The settings menu opens with the touchpad click and Options together (the Switch's Minus and Plus, which open it
+  on PC too); the D-pad or the left stick moves, Cross selects, Circle goes back, L1 and R1 switch tabs.
+- Writes to `/data` can block for 100 ms and more. The log (`logs/xc2.log`) and stderr (`logs/stderr.log`, through a
+  pipe) are written by a thread of their own (`platform/ps5.c` `ps5_log_write`, `platform/ps5_title.c`
+  `stderr_start`); before that, the render thread spent a third of its time in log writes, and RADV's statistics line,
+  printed to stderr every 10 s under its submit lock, made a 130-170 ms frame each time.
+
 ## Title
 
 `PPSA94038` (the `04038` is from XC2's Switch title ID `0100E95004038000`), concept `94038`. The probe title uses

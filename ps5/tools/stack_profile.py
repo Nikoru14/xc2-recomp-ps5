@@ -117,6 +117,9 @@ def main():
     ap.add_argument("--symbolizer", default=os.path.expanduser(
         "~/xc2-ps5/toolchain/LLVM-22.1.8-Linux-X64/bin/llvm-symbolizer"))
     ap.add_argument("--top", type=int, default=6, help="stacks listed per thread (default 6)")
+    ap.add_argument("--thread", action="append", default=[],
+                    help="a thread to look into (e.g. 'guest main#0'): the share of its samples each function appears "
+                         "in, and its most common whole stacks; may be given more than once")
     args = ap.parse_args()
 
     samples = parse(args.stacks)
@@ -166,6 +169,24 @@ def main():
         print(f"\n{title}: {n} samples")
         for k, v in c.most_common(15):
             print(f"  {100 * v / max(n, 1):5.1f}%  {k}")
+
+    # Threads looked into: inclusive shares, then whole stacks
+    for want in args.thread:
+        stacks = [ad for _, th in samples for n, ad in th if n == want and ad]
+        print(f"\n==== {want}: {len(stacks)} sampled stacks")
+        if not stacks:
+            continue
+        inc = collections.Counter()
+        for ad in stacks:
+            for f in {func_of(a, names) for a in ad}:
+                inc[f] += 1
+        print("\nfunctions by the share of samples they appear in (anywhere in the stack):")
+        for k, v in inc.most_common(40):
+            print(f"  {100 * v / len(stacks):5.1f}%  {k}")
+        whole = collections.Counter(" <- ".join(func_of(a, names) for a in ad) for ad in stacks)
+        print("\nmost common whole stacks (innermost first):")
+        for k, v in whole.most_common(15):
+            print(f"  {100 * v / len(stacks):5.1f}%  {k}")
 
     # Timeline
     print("\n==== timeline (W waiting, R running, K other kernel call, - not sampled)")

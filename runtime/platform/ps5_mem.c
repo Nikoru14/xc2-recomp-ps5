@@ -417,6 +417,7 @@ static int in_flight(uint64_t p);   // kernel writes in flight, below
 #define HOT_AFTER 2
 #define HOT_QUERIES 13
 static volatile uint64_t n_hot_kept;
+static volatile uint64_t n_ahead;   // pages disarmed ahead of a forward run (disarm_ahead, below)
 
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
@@ -481,10 +482,13 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         if (now >= next_ns) {
             next_ns = now + 60000000000ull;
             uint64_t f = n_watch_faults, ar = n_armed, h = n_hot_kept, pc = n_protect;
+            static uint64_t d0;
+            uint64_t d = n_ahead;
             fprintf(stderr, "platform: write watch, last 60 s: %llu faults, %llu pages armed, %llu kept writable as "
-                    "hot, %llu protection changes\n", (unsigned long long)(f - f0), (unsigned long long)(ar - a0),
-                    (unsigned long long)(h - h0), (unsigned long long)(pc - p0));
-            f0 = f, a0 = ar, h0 = h, p0 = pc;
+                    "hot, %llu disarmed ahead, %llu protection changes\n", (unsigned long long)(f - f0),
+                    (unsigned long long)(ar - a0), (unsigned long long)(h - h0), (unsigned long long)(d - d0),
+                    (unsigned long long)(pc - p0));
+            f0 = f, a0 = ar, h0 = h, p0 = pc, d0 = d;
         }
     }
     if (reset)
@@ -655,6 +659,35 @@ int plat_crash_dump(const char *path, const PlatCrash *c, const uint64_t (*range
     return 0;
 }
 
+// Fault-ahead. Much of what the render thread writes each frame is new: ring buffers it fills forward, so a page is
+// rarely written two frames in a row and never becomes hot, and each 16 KiB page took a fault of its own (700k-1M
+// faults a minute in a town after the hot pages). A fault on a page whose predecessor was written since its last arm
+// is a forward run: the next armed pages, up to AHEAD_PAGES of them with the same protection, are disarmed with the
+// same single protection change, and reported written at the next query. A page disarmed that way and not written is
+// copied once for nothing; a page the run then writes costs no fault.
+#define AHEAD_PAGES 7
+
+static void disarm_ahead(uint64_t p) {
+    Chunk *c = chunk_of(p);
+    if (!c || p < NP || down(p - NP, GIB) != down(p, GIB)) return;
+    if (c->np[((p - NP) % GIB) / NP] != W_DIRTY) return;   // not a forward run
+    int prot = native_prot(p);
+    uint64_t q = p + NP, end = q;
+    for (int i = 0; i < AHEAD_PAGES && down(q, GIB) == down(p, GIB); i++, q += NP) {
+        if (!(c->uf[unit_ix(q)] & U_WATCH) || c->phys[unit_ix(q)] < 0) break;
+        volatile uint8_t *w = &c->np[(q % GIB) / NP];
+        if (*w != W_ARMED) break;
+        __atomic_store_n(w, W_DIRTY, __ATOMIC_RELEASE);
+        if (native_prot(q) != prot) {   // a page the guest protects differently: left as it was
+            __atomic_store_n(w, W_ARMED, __ATOMIC_RELEASE);
+            break;
+        }
+        end = q + NP;
+    }
+    if (end > p + NP && mprotect_n(p + NP, end - (p + NP), prot))
+        __atomic_add_fetch(&n_ahead, (end - (p + NP)) / NP, __ATOMIC_RELAXED);
+}
+
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     const mcontext_t *m = &u->uc_mcontext;
@@ -670,6 +703,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         if (disarm(down(addr, NP))) {
             Chunk *hc = chunk_of(down(addr, NP));
             if (hc) hc->streak[(down(addr, NP) % GIB) / NP] |= HOT_FAULTED;   // a byte store, as the page states
+            disarm_ahead(down(addr, NP));
             __atomic_add_fetch(&n_watch_faults, 1, __ATOMIC_RELAXED);
             return;
         }

@@ -1178,6 +1178,7 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 struct PlatChild {
@@ -1227,11 +1228,42 @@ static int read_all(int fd, void *data, size_t n) {
     return 1;
 }
 
+// A translator that does not answer must not stall play: the connection is given CONNECT_MS (a refused one fails at
+// once, but a PC that is off or unreachable would hold connect() until the network's own timeout, over a minute, while a
+// draw waits for its shader: XC2PS5-test-prepare hung there), and after a failure no connection is tried for
+// RETRY_AFTER_NS, so the draws that need a missing shader are skipped instead (gfx_shader.c treats the start as failed).
+#define CONNECT_MS 2000
+#define RETRY_AFTER_NS (20ull * 1000000000ull)
+static volatile uint64_t translator_down_until;
+
+static int connect_within(int fd, const struct sockaddr_in *sa, int ms) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return connect(fd, (const struct sockaddr *)sa, sizeof *sa) == 0;
+    int ok = connect(fd, (const struct sockaddr *)sa, sizeof *sa) == 0;
+    if (!ok && errno == EINPROGRESS) {
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        int r = poll(&p, 1, ms);
+        if (r == 0) errno = ETIMEDOUT;
+        if (r == 1) {
+            int e = 0;
+            socklen_t len = sizeof e;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) == 0 && e == 0) ok = 1;
+            else errno = e ? e : ECONNREFUSED;
+        }
+    }
+    fcntl(fd, F_SETFL, flags);   // blocking again: the requests and replies are read and written whole
+    return ok;
+}
+
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
     (void)arg;   // the server starts the translator with its own arguments
     if (err) *err = ENOSYS;
     struct sockaddr_in sa;
     if (!remote_program(exe)) return NULL;
+    if (plat_now_ns() < __atomic_load_n(&translator_down_until, __ATOMIC_RELAXED)) {
+        if (err) *err = ECONNREFUSED;
+        return NULL;
+    }
     if (!remote_address(exe, &sa)) {
         if (err) *err = EINVAL;
         return NULL;
@@ -1243,9 +1275,12 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) {
-        if (err) *err = (uint32_t)errno;
-        fprintf(stderr, "platform: the translator at %s does not answer (errno %d)\n", exe, errno);
+    if (!connect_within(fd, &sa, CONNECT_MS)) {
+        int e = errno;
+        if (err) *err = (uint32_t)e;
+        __atomic_store_n(&translator_down_until, plat_now_ns() + RETRY_AFTER_NS, __ATOMIC_RELAXED);
+        fprintf(stderr, "platform: the translator at %s does not answer (errno %d); shaders it would translate are "
+                "skipped for %d s\n", exe, e, (int)(RETRY_AFTER_NS / 1000000000u));
         close(fd);
         return NULL;
     }

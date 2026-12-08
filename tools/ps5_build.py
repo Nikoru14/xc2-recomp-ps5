@@ -126,8 +126,12 @@ class Ps5:
         isolated RADV."""
         script = (PS5 / 'tools' / 'link-title.sh').as_posix()
         radv = self.radv_isolated(out)
+        # --ps5-lto: lld's ThinLTO options, as build_game.py use_lto gives the PC link through the compiler driver
+        lto = getattr(self, 'lto_jobs', 0)
+        env = (f'XC2_LINK_LTO="--thinlto-jobs={lto} --thinlto-cache-dir=$builddir/lto-cache --lto-O2" '
+               if lto else '')
         return ['rule link_ps5',
-                f'  command = RADV_ARCHIVE={radv.as_posix()} bash {script} $out $builddir/ps5link '
+                f'  command = {env}RADV_ARCHIVE={radv.as_posix()} bash {script} $out $builddir/ps5link '
                 f'{self.vulkan.as_posix()} {self.sdk.as_posix()} $in {" ".join(self.libs())}',
                 '  description = LINK $out', '']
 

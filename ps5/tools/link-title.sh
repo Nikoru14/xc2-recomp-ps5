@@ -94,7 +94,11 @@ radv_link_flags+=(--wrap=exit --wrap=_Exit --wrap=_exit)
 # variables: _umtx_op's word waits lost wakes on the console.
 radv_link_flags+=(--wrap=_umtx_op)
 
-"$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
+# build_game.py --ps5-lto: the generated objects are LLVM bitcode, and lld runs ThinLTO over them (XC2_LINK_LTO holds
+# its options: jobs, cache, optimization level)
+read -r -a lto_flags <<< "${XC2_LINK_LTO:-}"
+
+"$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" "${lto_flags[@]}" \
     --version-script "$ps5/native/app-symbols.map" --exclude-libs=ALL \
     -e _start -o "$out.new" \
     --start-group "${objects[@]}" --end-group \

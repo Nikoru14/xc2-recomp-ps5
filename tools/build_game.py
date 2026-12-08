@@ -1261,6 +1261,9 @@ def main():
                                                   'repository\'s (for a title you build for yourself)')
     ap.add_argument('--ps5-art', type=Path, help='--target ps5: a folder with pic0.dds and pic1.dds, the home-screen art '
                                                  '(for a title you build for yourself)')
+    ap.add_argument('--ps5-lto', action='store_true',
+                    help='--target ps5: ThinLTO over the generated code, in the SDK linker (prospero-lld); off by '
+                         'default until measured on the console')
     ap.add_argument('--ps5-label', default='XC2PS5-dev',
                     help='--target ps5: the build\'s name in the start-up notification and the log')
     args = ap.parse_args()
@@ -1272,8 +1275,8 @@ def main():
             sys.exit('build_game --target ps5: --pgo-*, --toolchain, --sysroot and --cpu do not apply')
         PS5 = ps5_build.Ps5(args.ps5_vulkan, args.ps5_deps, args.ps5_label, args.ps5_icon, args.ps5_art)
         EXE = 'eboot.elf'
-        # ThinLTO with the SDK's linker is untried: per-file code for now
-        args.no_lto, args.no_pgo = True, True
+        # ThinLTO only when asked (--ps5-lto): the SDK's lld links the bitcode, the console has not measured it yet
+        args.no_lto, args.no_pgo = not args.ps5_lto, True
         GEN_FLAGS = GEN_FLAGS + PS5.flags()
         RT_FLAGS = RT_FLAGS + PS5.rt_flags()
 
@@ -1340,6 +1343,8 @@ def main():
     jobs = args.jobs or max(1, min(cpus, budget // JOB_MEM))
     if not args.no_lto:
         use_lto(jobs)
+        if PS5:
+            PS5.lto_jobs = jobs   # the PS5 link (ps5/tools/link-title.sh) runs lld itself, without LINK_FLAGS
     if args.pgo_generate and args.runtime_lib:
         # The prebuilt library was compiled without XC2_PGO_GENERATE, so plat_exit would never write the profile
         sys.exit('--pgo-generate needs the runtime compiled here, not --runtime-lib')

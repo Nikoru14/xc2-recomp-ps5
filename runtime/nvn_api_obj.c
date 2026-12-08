@@ -745,9 +745,18 @@ NVN_API(nvnWindowAcquireTexture) {
     *out = idx;
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
     if (at) {
-        uint64_t p0 = perf_begin();
+        uint64_t p0 = perf_begin(), t0 = kern_now_ns();
         sleep_until(at);
         perf_end(PERF_PACE, p0);
+        // A wait past two periods means a slot far ahead or a sleep that overran it: the first few are logged
+        uint64_t t1 = kern_now_ns(), period = present_period(o);
+        static int long_waits;
+        if (t1 - t0 > 2 * period + 20000000ull && long_waits < 20) {
+            long_waits++;
+            rt_log("nvn: acquire of image %d waited %.1f ms for a slot %.1f ms ahead (period %.1f ms, %.1f ms past "
+                   "it)", idx, (t1 - t0) / 1e6, at > t0 ? (at - t0) / 1e6 : 0.0, period / 1e6,
+                   t1 > at ? (t1 - at) / 1e6 : 0.0);
+        }
     }
     // XC2_PACE=buffer: the image's previous present must be blitted before the game writes the image again
     if (pace_buffer() && idx < 4 && o->ticket[idx]) gfx_present_wait_blit(o->ticket[idx]);

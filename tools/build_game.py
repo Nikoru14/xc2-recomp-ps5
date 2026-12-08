@@ -192,6 +192,7 @@ def use_lto(jobs):
 # keeps it in each rebuild without the flag. A held-out recording of the user's play (8 rounds, 2026-11-15) ran 0.63 ms
 # faster per frame (se 0.25) with a profile of three other recordings.
 DEFAULT_PGO = ROOT / 'build' / 'pgo' / 'default.profdata'
+PS5_OUT = None   # the PS5 build's output folder, where use_pgo builds the console's profile runtime
 
 
 def use_pgo(generate, profdata):
@@ -207,7 +208,15 @@ def use_pgo(generate, profdata):
     better on the third. The profile's hash goes into the flags, so a new profile recompiles the generated code and the
     object cache does not mix objects of two profiles."""
     global GEN_FLAGS, LINK_FLAGS, RT_FLAGS
-    if generate:
+    if generate and PS5:
+        # The console's own build of the runtime, linked by ps5/tools/link-title.sh with the other libraries; the
+        # title writes the counters to /data/XC2/logs/xc2.profraw once a minute and when it closes (ps5_title.c)
+        # -fno-autolink: on the PS targets each instrumented object also asks the linker for the SDK's own
+        # libclang_rt.profile_nosubmission.a, which this toolchain does not have
+        PS5.extra_libs = [PS5.profile_runtime(PS5_OUT)]
+        GEN_FLAGS = GEN_FLAGS + ['-fprofile-generate', '-fno-autolink']
+        RT_FLAGS = RT_FLAGS + ['-DXC2_PGO_GENERATE']
+    elif generate:
         lib = pgo_runtime()
         if not lib:
             sys.exit('--pgo-generate: the profile runtime (libclang_rt.profile) of this clang is missing; on MSYS2 '
@@ -1267,16 +1276,17 @@ def main():
     ap.add_argument('--ps5-label', default='XC2PS5-dev',
                     help='--target ps5: the build\'s name in the start-up notification and the log')
     args = ap.parse_args()
-    global EXE, PS5, GEN_FLAGS, RT_FLAGS
+    global EXE, PS5, GEN_FLAGS, RT_FLAGS, PS5_OUT
     if args.target == 'ps5':
         if WIN:
             sys.exit('build_game --target ps5: build on Linux or WSL2 (docs/ps5.md)')
-        if args.pgo_generate or args.pgo_use or args.toolchain or args.sysroot or args.cpu != 'v3':
-            sys.exit('build_game --target ps5: --pgo-*, --toolchain, --sysroot and --cpu do not apply')
+        if args.toolchain or args.sysroot or args.cpu != 'v3':
+            sys.exit('build_game --target ps5: --toolchain, --sysroot and --cpu do not apply')
         PS5 = ps5_build.Ps5(args.ps5_vulkan, args.ps5_deps, args.ps5_label, args.ps5_icon, args.ps5_art)
         EXE = 'eboot.elf'
         # ThinLTO only when asked (--ps5-lto): the SDK's lld links the bitcode, the console has not measured it yet
-        args.no_lto, args.no_pgo = not args.ps5_lto, True
+        # PGO only when asked (--pgo-generate, --pgo-use): build/pgo/default.profdata is the PC's
+        args.no_lto, args.no_pgo = not args.ps5_lto, not (args.pgo_generate or args.pgo_use)
         GEN_FLAGS = GEN_FLAGS + PS5.flags()
         RT_FLAGS = RT_FLAGS + PS5.rt_flags()
 
@@ -1353,6 +1363,7 @@ def main():
         args.pgo_use = DEFAULT_PGO
         print(f'build_game: profile-guided optimization with {flag_path(DEFAULT_PGO)} (--no-pgo builds without it)')
     if args.pgo_generate or args.pgo_use:
+        PS5_OUT = out
         use_pgo(args.pgo_generate, args.pgo_use.resolve() if args.pgo_use else None)
     global RUNTIME
     RUNTIME = (args.runtime or RUNTIME).resolve()

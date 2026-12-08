@@ -46,6 +46,13 @@ SECTIONS {
     } : ro
     .gcc_except_table : { *(.gcc_except_table .gcc_except_table.*) } : ro
     .rodata : { *(.rodata .rodata.*) } : ro
+    /* XC2: the names of the functions a --pgo-generate build counts (the other profile sections are with .data):
+     * read-only, so in the read-only segment, which ps5-native-tool requires of every read-only section. */
+    __llvm_prf_names : {
+        PROVIDE_HIDDEN(__start___llvm_prf_names = .);
+        KEEP(*(__llvm_prf_names))
+        PROVIDE_HIDDEN(__stop___llvm_prf_names = .);
+    } : ro
 
     /* .got must open the RELRO segment or the console refuses to
      * start the title (CE-107750-0); the OpenLF2 PS5 port found the same.
@@ -107,6 +114,45 @@ SECTIONS {
         *(.dynamic)
     } : data : dynamic
     .data : { *(.data .data.*) } : data
+    /* XC2: LLVM's profile counters and their tables, in a build made with build_game.py --pgo-generate (the profile
+     * runtime finds them by their __start_ and __stop_ bounds, tools/ps5_build.py profile_runtime). Each is placed
+     * here with its bounds always defined, as the runtime's tables above: an undefined bound would be a weak import,
+     * which the title converter refuses. In other builds they are empty. */
+    __llvm_prf_cnts : {
+        PROVIDE_HIDDEN(__start___llvm_prf_cnts = .);
+        KEEP(*(__llvm_prf_cnts))
+        PROVIDE_HIDDEN(__stop___llvm_prf_cnts = .);
+    } : data
+    __llvm_prf_data : {
+        PROVIDE_HIDDEN(__start___llvm_prf_data = .);
+        KEEP(*(__llvm_prf_data))
+        PROVIDE_HIDDEN(__stop___llvm_prf_data = .);
+    } : data
+    __llvm_prf_vnds : {
+        PROVIDE_HIDDEN(__start___llvm_prf_vnds = .);
+        KEEP(*(__llvm_prf_vnds))
+        PROVIDE_HIDDEN(__stop___llvm_prf_vnds = .);
+    } : data
+    __llvm_prf_vns : {
+        PROVIDE_HIDDEN(__start___llvm_prf_vns = .);
+        KEEP(*(__llvm_prf_vns))
+        PROVIDE_HIDDEN(__stop___llvm_prf_vns = .);
+    } : data
+    __llvm_prf_vtab : {
+        PROVIDE_HIDDEN(__start___llvm_prf_vtab = .);
+        KEEP(*(__llvm_prf_vtab))
+        PROVIDE_HIDDEN(__stop___llvm_prf_vtab = .);
+    } : data
+    __llvm_prf_bits : {
+        PROVIDE_HIDDEN(__start___llvm_prf_bits = .);
+        KEEP(*(__llvm_prf_bits))
+        PROVIDE_HIDDEN(__stop___llvm_prf_bits = .);
+    } : data
+    __llvm_covinit : {
+        PROVIDE_HIDDEN(__start___llvm_covinit = .);
+        KEEP(*(__llvm_covinit))
+        PROVIDE_HIDDEN(__stop___llvm_covinit = .);
+    } : data
     .tdata : { *(.tdata .tdata.*) } : data
     .tbss : { *(.tbss .tbss.*) } : data
     .bss : {

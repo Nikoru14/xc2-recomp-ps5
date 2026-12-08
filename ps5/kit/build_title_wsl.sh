@@ -65,6 +65,11 @@ icon=()
 [[ -f $install/ps5-art/pic0.dds ]] && icon+=(--ps5-art "$install/ps5-art")
 # XC2_PS5_LTO=1: ThinLTO over the game's code (build_game.py --ps5-lto), being measured on the console
 if [[ ${XC2_PS5_LTO:-0} == 1 ]]; then icon+=(--ps5-lto); fi
+# Profile-guided optimization (docs/ps5.md): XC2_PS5_PGO_GENERATE=1 makes a profiling build that writes
+# /data/XC2/logs/xc2.profraw while it is played; XC2_PS5_PGO_USE=<file>.profdata (llvm-profdata merge of that file)
+# compiles the game's code with the profile
+if [[ ${XC2_PS5_PGO_GENERATE:-0} == 1 ]]; then icon+=(--pgo-generate); fi
+if [[ -n ${XC2_PS5_PGO_USE:-} ]]; then icon+=(--pgo-use "$XC2_PS5_PGO_USE"); fi
 "$py" tools/build_game.py --target ps5 --version "$version" --exefs "$install/exefs" --romfs "$install/romfs" \
     --ps5-vulkan "$work/toolchain/PS5_Vulkan" --ps5-deps "$work/deps" --ps5-label "$label" "${icon[@]}"
 

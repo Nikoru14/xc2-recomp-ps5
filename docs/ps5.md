@@ -343,6 +343,26 @@ pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror 
 Argentum run, with 45-75 ms frames after it), and the first-time shader pauses (each new area; reading 10,357 small
 shader files takes 8-12 s at start).
 
+### Profile-guided optimization
+
+The game's code compiled with a profile of real play: the compiler lays out hot and cold paths, inlines and promotes
+indirect calls by the measured counts. On the PC it gave +6.6 % on the trained play and about 2 % elsewhere
+(`tools/build_game.py` `use_pgo`).
+
+1. A profiling build: `XC2_PS5_PGO_GENERATE=1 bash ~/xc2-recomp-ps5/ps5/kit/build_title_wsl.sh <install> <label>`.
+   The game's code counts its branches and calls (slower than a normal build); LLVM's profile runtime, which LLVM 22
+   ships for Linux only, is fetched at the pinned tag and built for the console (`tools/ps5_build.py`
+   `profile_runtime`), and the title writes `/data/XC2/logs/xc2.profraw` once a minute and when it closes
+   (`ps5_title.c` `pgo_start`).
+2. Play what should run faster (towns, fights, the field) for a while, then copy `xc2.profraw` to the PC.
+3. `~/xc2-ps5/toolchain/LLVM-22.1.8-Linux-X64/bin/llvm-profdata merge -o ~/xc2-ps5/xc2.profdata <xc2.profraw>`.
+4. `XC2_PS5_PGO_USE=~/xc2-ps5/xc2.profdata bash ~/xc2-recomp-ps5/ps5/kit/build_title_wsl.sh <install> <label>`, from
+   the same commit as step 1 (the profile names the generated C it counted).
+
+`ps5/native/ps5-pie.ld` places the profile sections with defined bounds (`__llvm_prf_names` in the read-only
+segment, which `ps5-native-tool` requires); the profiling pass makes each object ask for the SDK's
+`libclang_rt.profile_nosubmission.a`, so that link passes `--no-dependent-libraries`.
+
 ## Diagnostics
 
 All of these are off unless their file or key is there, and write into `/data/XC2/logs/`.

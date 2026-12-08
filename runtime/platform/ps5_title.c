@@ -174,6 +174,43 @@ static void sampler_start(void) {
 }
 
 
+#ifdef XC2_PGO_GENERATE
+// build_game.py --pgo-generate: the game's code counts its branches and calls (LLVM's profile runtime, built for the
+// console by tools/ps5_build.py profile_runtime). A title is closed from the home screen without running atexit, so
+// the counters, which only grow, are written to logs/xc2.profraw once a minute and when the title closes (ps5.c
+// plat_exit); each write replaces the last. llvm-profdata merge turns the file into the profile build_game.py
+// --pgo-use compiles the game's code with (docs/ps5.md, "Profile-guided optimization").
+int __llvm_profile_runtime;   // what every instrumented object refers to; the runtime's own is a C++ constructor
+void __llvm_profile_set_filename(const char *name);
+int __llvm_profile_write_file(void);
+
+void ps5_pgo_write(void) {
+    static PlatMutex lock = PLAT_MUTEX_INIT;
+    plat_mutex_lock(&lock);
+    uint64_t t0 = plat_now_ns();
+    int rc = __llvm_profile_write_file();
+    fprintf(stderr, "ps5: profile counters written to logs/xc2.profraw in %.0f ms%s\n", (double)(plat_now_ns() - t0) / 1e6,
+            rc ? " (failed)" : "");
+    plat_mutex_unlock(&lock);
+}
+
+static void pgo_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_sleep_ms(60000);
+        ps5_pgo_write();
+    }
+}
+
+static void pgo_start(void) {
+    static char path[512];
+    snprintf(path, sizeof path, "%slogs/xc2.profraw", ps5_data_dir());
+    __llvm_profile_set_filename(path);
+    if (plat_thread_new(pgo_main, NULL, "pgo writer"))
+        fprintf(stderr, "ps5: profiling build: counters go to logs/xc2.profraw once a minute and at the close\n");
+}
+#endif
+
 // ---- memory check (mem-check.txt in the data folder): how fast the CPU reads, chases pointers and takes an
 // uncontended lock in three kinds of memory, so a slow kind shows. The game's main thread runs its own code nearly all
 // the time on the console (stack samples) and enters the SDK's critical section about 19,000 times a frame, an atomic
@@ -464,6 +501,9 @@ static void mem_check(void) {
 static int title_main(int argc, char **argv, char **envp) {
     (void)envp;
     sampler_start();
+#ifdef XC2_PGO_GENERATE
+    pgo_start();
+#endif
     mem_check();
     char answers[512], programs[512], done[512];
     snprintf(answers, sizeof answers, "%sseed-answers.bin", ps5_data_dir());

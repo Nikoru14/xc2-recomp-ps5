@@ -307,7 +307,36 @@ Tried after that, measured, and not taken:
 - ThinLTO over the generated code (`build_game.py --ps5-lto`, `XC2_PS5_LTO=1` for `build_title_wsl.sh`): links with
   the SDK's lld and runs, 48-54 fps against 48-55; off by default.
 - Splitting the replay over two threads: not started, as the replay thread waits 38 % of the time even in fights. It
-  becomes worth it only when a profile shows the replay thread running nearly all the time.
+  becomes worth it only when a profile shows the replay thread running nearly all the time. Torigoth Market (37-44
+  fps, the overlay's "GPU frame prep" 27 ms) did not show it either: the replay thread waited 26-38 % of the time
+  there, and the 27 ms includes waiting for the render thread's next submit.
+
+Torigoth Market with `trace = sched` (37-44 fps): the game's threads keep 1.9-2.1 of the 3 virtual cores busy, so they
+are not short of cores; the render thread waits for a core 0 % of the time and the main thread 6 %. The render thread
+runs 68 %, is in host calls (the submit) 10 % and waits 22 % on one condition variable, for the main thread's next
+frame; the main thread runs 59 % and waits 24 % on a condition variable and 11 % on locks its job workers (`0x1021`,
+`0x1022`) hold. The replay's frame bound held the game back for 24-104 ms a minute. The frame there is the main and
+render threads' own game code taking turns, at 60 fps again as soon as one leaves the market.
+
+Measured on the console's CPU layout (`mem-check.txt`, `ps5_title.c` `layout_check`): a cache line's round trip is
+53-56 ns inside one four-core cluster and 477-482 ns between the two clusters, but keeping the game's threads on one
+cluster (an A/B run in Torigoth Market) changed the frame time by 0.4 %, and one thread per core (`one_per_core`) by
+0.9 %: the kernel's placement is fine. Page size matters: one load per 16 KiB page over 256 MiB costs 31 ns with
+guest memory's 64 KiB alignment and 12 ns with 2 MiB alignment, where the kernel uses 2 MiB pages, and a write-watch
+protection change inside such a page works. `ps5_mem.c` `back_units` now backs the 2 MiB-aligned middle of each run
+with 2 MiB pages (`large_pages = 0` turns it off). In Torigoth Market 3.3 of 3.3 GiB of guest memory got 2 MiB pages and
+the game ran 45.9 and 46.7 fps (1 % low 32.8, 34.5) against 44.7 and 45.3 (33.6, 34.2) with `large_pages = 0`: about
+1 fps, inside the spread between runs, so the game's code is not held back by page walks the way the check is. Kept,
+as it costs nothing. The fault-ahead window that grows with the run took Torigoth
+Market's faults from 140-150k to 108-131k a minute and its protection changes from 257-296k to 210-254k.
+
+Tried and dropped: `-mtune=znver2` on every PS5 compile (instruction scheduling for the console's Zen 2 cores). The
+code changed, but Torigoth Market ran 42.3 and 43.1 fps (1 % low 32.0, 33.1; 599 and 522 frames over 25 ms) against
+45.9 and 46.7 (32.8, 34.5; 313 and 250) without it. Also dropped: a page hot after one fault instead of two and a
+fault-ahead window of 63 pages. In an A/B run in Torigoth Market it took faults from 110-130k to 75-93k a minute but
+kept 1.0-1.3M pages writable instead of 0.8-1.0M, and the copies cost more than the faults saved: 38.3 fps against
+42.5 (+10.9 % frame time, replay +22.8 %). A protection change costs 28.5 us in CPU-only direct memory and in CPU+GPU direct memory alike
+(`mem-check.txt`), so the GPU mapping is not what makes it slow.
 
 So a steady 60 would need the game's render code itself to run faster on the console's CPU. Still worth doing: the
 pauses when the 8 GiB device-local budget fills (`mem: pool ... gets its mirror in host memory`, twice in an
@@ -330,7 +359,13 @@ All of these are off unless their file or key is there, and write into `/data/XC
   threads waited on most.
 - **Memory and CPU check:** an empty `/data/XC2/mem-check.txt` times, at start, sequential reads, dependent loads and
   an uncontended lock in the title heap, CPU-only direct memory and guest-style direct memory, plus a dependent
-  multiply-add chain and a thread-local access (`ps5_title.c` `mem_check`), into stderr.log.
+  multiply-add chain and a thread-local access (`ps5_title.c` `mem_check`), into stderr.log. It also walks 256 MiB of guest-style
+  memory one load per 16 KiB page, mapped with 64 KiB and with 2 MiB alignment (does the kernel give 2 MiB pages, and
+  does a write-watch protection change inside one keep working), and times a cache line's round trip between CPUs
+  0-1 (one core), 0-2 and 0-6 (one cluster) and 0-8, 0-12 and 2-10 (two clusters) (`layout_check`).
+- **A/B runs:** `ab = 20` switches a setting that takes `ab` as its value (e.g. `one_per_core = ab`) on in every
+  other block of 20 s, and xc2.log gets a `perf: frame` line every 60 presents for
+  `python3 tools/ab_summary.py xc2.log`.
 - **Hang reports:** after 30 s without a present the runtime writes one, the host threads' stacks first.
 - **Frame times:** `xc2.log` has a `frametime:` line a minute (mean, 1 % low, the five worst frames split into shader
   translation, pipeline build, texture upload, replay and fence or present wait) without any key.

@@ -78,7 +78,8 @@ class Ps5:
 
     def flags(self):
         """Flags for every compile: frame pointers (the crash report walks them), the libraries' headers, RADV's
-        Vulkan headers, and ps5/include (headers the SDK refuses, such as <malloc.h>, made to work)."""
+        Vulkan headers, and ps5/include (headers the SDK refuses, such as <malloc.h>, made to work). -mtune=znver2 was
+        measured slower on the console (docs/ps5.md)."""
         return ['-fno-omit-frame-pointer', f'-I{(PS5 / "include").as_posix()}', f'-I{(self.deps / "include").as_posix()}',
                 f'-I{(self.radv / "include").as_posix()}', '-DXC2_PS5=1']
 

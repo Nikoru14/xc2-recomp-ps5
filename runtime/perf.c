@@ -401,7 +401,11 @@ void perf_present(uint64_t frame) {
         flight_frame(frame, now, d, &pf, counts);
     }
     callcap_frame(frame, d);
-    if (!(rt_trace & RT_TRACE_PERF)) {
+    // The 60-present window line also when an A/B test runs (XC2_AB), for tools/ab_summary.py without the cost of
+    // XC2_TRACE=perf's GPU timestamps
+    static int ab_on = -1;
+    if (ab_on < 0) ab_on = cfg_get("XC2_AB") && *cfg_get("XC2_AB");
+    if (!(rt_trace & RT_TRACE_PERF) && !ab_on) {
         memset(frame_ns, 0, sizeof frame_ns);
         memset(rep_frame_ns, 0, sizeof rep_frame_ns);
         for (int k = 0; k < PERF_SPAN_N; k++) __atomic_store_n(&span_ns[k], 0, __ATOMIC_RELAXED);

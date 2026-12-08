@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <pthread_np.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +267,180 @@ static void cpu_check(void) {
             (unsigned long long)(x & 1));
 }
 
+// ---- what the console's CPU layout costs, for thread placement and page size (ps5.c XC2_CPU_LAYOUT, ps5_mem.c
+// back_units). Page walks: a random walk with one load per 16 KiB page over 256 MiB of guest-style direct memory, mapped
+// with 64 KiB alignment as guest memory is now and with 2 MiB alignment, where the kernel may use 2 MiB pages; then a
+// protection change of one page inside the 2 MiB mapping, as the write watch makes, and the walk again. Core to core:
+// the round trip of a cache line between two threads pinned to two CPUs: one core's two threads, two cores of one
+// cluster, two clusters.
+#define TLB_BYTES (256u << 20)
+
+static int pin_self(int cpu) {
+    uint64_t set[2] = {1ull << cpu, 0};   // the console's affinity calls take 16 bytes (ps5.c)
+    return !pthread_setaffinity_np(pthread_self(), sizeof set, (cpuset_t *)(void *)set);
+}
+
+static double tlb_walk(uint8_t *p) {
+    uint32_t n = TLB_BYTES / 0x4000, *perm = malloc(n * sizeof *perm);
+    if (!perm) return -1;
+    for (uint32_t i = 0; i < n; i++) perm[i] = i;
+    uint64_t r = 0x2545F4914F6CDD1Dull;
+    for (uint32_t i = n - 1; i > 0; i--) {
+        r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+        uint32_t j = (uint32_t)(r % (i + 1)), t = perm[i];
+        perm[i] = perm[j], perm[j] = t;
+    }
+    // Slot i's word holds the next slot's offset; the offset inside the page varies so the walk spreads over the caches
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t at = (uint64_t)perm[i] * 0x4000 + (perm[i] % 255) * 64;
+        uint64_t nx = (uint64_t)perm[(i + 1) % n] * 0x4000 + (perm[(i + 1) % n] % 255) * 64;
+        *(uint64_t *)(p + at) = nx;
+    }
+    uint64_t at = (uint64_t)perm[0] * 0x4000 + (perm[0] % 255) * 64;
+    free(perm);
+    for (int i = 0; i < 100000; i++) at = *(volatile uint64_t *)(p + at);   // warm
+    uint64_t t0 = plat_now_ns();
+    for (int i = 0; i < 2000000; i++) at = *(volatile uint64_t *)(p + at);
+    double ns = (double)(plat_now_ns() - t0) / 2000000;
+    return at == 1 ? -1 : ns;
+}
+
+static void tlb_check_one(const char *what, size_t align, int prot) {
+    int64_t phys = -1;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), TLB_BYTES, align, PS5_KERNEL_DIRECT_TYPE_CPU,
+                                      &phys)) {
+        fprintf(stderr, "ps5: page check: %s: no direct memory\n", what);
+        return;
+    }
+    void *v = NULL;
+    int rc = sceKernelMapDirectMemory(&v, TLB_BYTES, prot, 0, phys, align);
+    if (rc) {
+        fprintf(stderr, "ps5: page check: %s: mapping failed (%#x)\n", what, (unsigned)rc);
+        sceKernelReleaseDirectMemory(phys, TLB_BYTES);
+        return;
+    }
+    uint8_t *p = v;
+    memset(p, 0, TLB_BYTES);
+    double walk = tlb_walk(p), after = -1;
+    int prot_rc = -1, kept = 0;
+    if (align > 0x10000) {
+        // One 16 KiB page in the middle made read-only and writable again, as the write watch does
+        uint8_t *q = p + TLB_BYTES / 2 + 0x4000;
+        uint64_t before = *(volatile uint64_t *)q;
+        prot_rc = sceKernelMprotect(q, 0x4000, prot & ~PS5_KERNEL_PROT_CPU_WRITE);
+        if (!prot_rc) prot_rc = sceKernelMprotect(q, 0x4000, prot);
+        kept = *(volatile uint64_t *)q == before;
+        after = tlb_walk(p);
+    }
+    fprintf(stderr, "ps5: page check: %-36s at %p: %.1f ns a load, one page per 16 KiB over 256 MiB", what, v, walk);
+    if (align > 0x10000)
+        fprintf(stderr, "; one page's protection changed and back: %s, data %s, then %.1f ns a load", prot_rc ? "failed"
+                : "ok", kept ? "kept" : "CHANGED", after);
+    fprintf(stderr, "\n");
+    sceKernelMunmap(v, TLB_BYTES);
+    sceKernelReleaseDirectMemory(phys, TLB_BYTES);
+}
+
+static struct {
+    volatile uint64_t line __attribute__((aligned(64)));
+    volatile int cpu, ready, stop;
+} pp;
+
+static void *pp_partner(void *arg) {
+    (void)arg;
+    if (!pin_self(pp.cpu)) {
+        pp.ready = -1;
+        return NULL;
+    }
+    pp.ready = 1;
+    uint64_t seen = 0;
+    while (!pp.stop) {
+        uint64_t v = pp.line;
+        if (v != seen && (v & 1)) pp.line = v + 1, seen = v + 1;
+    }
+    return NULL;
+}
+
+// Round trip in ns between CPU a (this thread) and CPU b; -1 when b could not be had
+static double ping_pong(int a, int b) {
+    pp.line = 0, pp.cpu = b, pp.ready = 0, pp.stop = 0;
+    pthread_t t;
+    if (pthread_create(&t, NULL, pp_partner, NULL)) return -1;
+    int ok = pin_self(a);
+    uint64_t end = plat_now_ns() + 1000000000ull;
+    while (!pp.ready && plat_now_ns() < end) sched_yield();
+    double rt = -1;
+    if (ok && pp.ready == 1) {
+        const int n = 200000;
+        uint64_t t0 = plat_now_ns(), v = 0;
+        int done = 0;
+        for (; done < n; done++) {
+            pp.line = v + 1;
+            uint64_t spin = 0;
+            while (pp.line != v + 2)
+                if (!(++spin & 0xffff) && plat_now_ns() > t0 + 2000000000ull) goto out;
+            v += 2;
+        }
+    out:
+        if (done) rt = (double)(plat_now_ns() - t0) / done;
+    }
+    pp.stop = 1;
+    pthread_join(t, NULL);
+    return rt;
+}
+
+static void *layout_check_main(void *arg) {
+    (void)arg;
+    static const int pairs[][2] = {{0, 1}, {0, 2}, {0, 6}, {0, 8}, {0, 12}, {2, 10}};
+    char line[512];
+    int k = snprintf(line, sizeof line, "ps5: core check: cache line round trip");
+    for (size_t i = 0; i < sizeof pairs / sizeof *pairs; i++)
+        k += snprintf(line + k, sizeof line - (size_t)k, "%s CPUs %d-%d %.0f ns", i ? "," : "", pairs[i][0],
+                      pairs[i][1], ping_pong(pairs[i][0], pairs[i][1]));
+    fprintf(stderr, "%s (one core's two threads; one cluster; two clusters)\n", line);
+    uint64_t all[2] = {0x1fff, 0};
+    pthread_setaffinity_np(pthread_self(), sizeof all, (cpuset_t *)(void *)all);
+    return NULL;
+}
+
+// What one write-watch protection change costs (ps5_mem.c mprotect_n): a 16 KiB page made read-only and writable
+// again, 1000 times, in direct memory mapped for the CPU alone and for the CPU and the GPU as guest memory is. If the
+// GPU mapping is what makes a change cost ~30 us, the two differ.
+static void protect_check_one(const char *what, int prot) {
+    int64_t phys = -1;
+    void *v = NULL;
+    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), 0x100000, 0x10000, PS5_KERNEL_DIRECT_TYPE_CPU,
+                                      &phys))
+        return;
+    if (sceKernelMapDirectMemory(&v, 0x100000, prot, 0, phys, 0x10000)) {
+        sceKernelReleaseDirectMemory(phys, 0x100000);
+        return;
+    }
+    uint8_t *q = (uint8_t *)v + 0x40000;
+    *(volatile uint8_t *)q = 1;
+    int fails = 0;
+    uint64_t t0 = plat_now_ns();
+    for (int i = 0; i < 1000; i++) {
+        fails += sceKernelMprotect(q, 0x4000, prot & ~PS5_KERNEL_PROT_CPU_WRITE) != 0;
+        fails += sceKernelMprotect(q, 0x4000, prot) != 0;
+    }
+    double us = (double)(plat_now_ns() - t0) / 2000 / 1000;
+    fprintf(stderr, "ps5: protect check: %-34s %.1f us a protection change (%d failed)\n", what, us, fails);
+    sceKernelMunmap(v, 0x100000);
+    sceKernelReleaseDirectMemory(phys, 0x100000);
+}
+
+static void layout_check(void) {
+    const int guest = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | PS5_KERNEL_PROT_GPU_READ |
+                      PS5_KERNEL_PROT_GPU_WRITE;
+    protect_check_one("direct memory, CPU only", PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
+    protect_check_one("direct memory, CPU+GPU (guest memory)", guest);
+    tlb_check_one("64 KiB alignment (guest memory now)", 0x10000, guest);
+    tlb_check_one("2 MiB alignment", 0x200000, guest);
+    pthread_t t;   // a thread of its own, so the title's main thread keeps its own affinity
+    if (!pthread_create(&t, NULL, layout_check_main, NULL)) pthread_join(t, NULL);
+}
+
 static void mem_check(void) {
     char path[512];
     snprintf(path, sizeof path, "%smem-check.txt", ps5_data_dir());
@@ -282,6 +458,7 @@ static void mem_check(void) {
     d = mc_direct(cpu | gpu, &phys);
     mem_check_one("direct memory, CPU+GPU (guest memory)", d);
     if (d) sceKernelMunmap(d, MC_BYTES), sceKernelReleaseDirectMemory(phys, MC_BYTES);
+    layout_check();
 }
 
 static int title_main(int argc, char **argv, char **envp) {

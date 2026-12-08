@@ -521,7 +521,9 @@ static void vram_log(uint64_t frame);
 
 void vk_mem_census(uint64_t frame) {
     static uint64_t window_start;
-    if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
+    // Every 600 frames with XC2_TRACE=perf, else every 3600 (about a minute): a long session's device-local memory
+    // grows (on the PS5 past the 8 GiB heap, where pools' mirrors went to host memory), and perf is too heavy there
+    if (frame && frame % ((rt_trace & RT_TRACE_PERF) ? 600 : 3600) == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_PERF) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
         mirror_log(frame), shadow_log(frame);   // mirror_log also logs the write-watch line
@@ -1577,6 +1579,9 @@ static MirrorAcc macc;                 // mirror_stat_lock: since the last summa
 static PlatMutex mirror_stat_lock = PLAT_MUTEX_INIT;
 static volatile int64_t m_live_n, m_live_bytes, m_refused_n[MR_N], m_refused_bytes[MR_N];
 static volatile int64_t m_host_n, m_host_bytes;   // mirrors in host memory (counted apart from m_live_*)
+#ifdef XC2_PS5
+static volatile int64_t m_budget_over;              // mirrors made device-local past the driver's budget
+#endif
 static volatile int64_t m_host_logged;            // all of them ever made: caps the log line in mirror_create
 static volatile int64_t m_flush_calls, m_flush_bytes, v_pages, v_skipped, v_mismatch;
 
@@ -1838,6 +1843,14 @@ static void mirror_create(PoolRec *r) {
     if (r1 >= SNAP_REGIONS) return refuse(r, MR_UNTRACKED, "outside the write-watched address space");
     uint64_t used, budget;
     int exact, host = vk_mem_vram(&used, &budget, &exact) && used + n + budget / 8 > budget;
+#ifdef XC2_PS5
+    // The console's heaps are one pool of direct memory that RADV reports as 8 GiB device-local and 4 GiB host, and
+    // its budget counts the imported guest memory too: usage read 7.6-9.5 GiB of the 8 through a session while every
+    // allocation succeeded. Going by it put the 480 MiB pool's mirror in host memory, which the GPU reads through the
+    // CPU's caches. The mirror goes device-local, and to host memory only when that allocation fails (below).
+    int budget_host = host;
+    host = 0;
+#endif
     uint32_t host_types = 0;
     if (host) {
         for (uint32_t t = 0; t < c->mem_props.memoryTypeCount; t++)
@@ -1862,6 +1875,21 @@ static void mirror_create(PoolRec *r) {
                                   .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
     if (host) ai = (VmaAllocationCreateInfo){.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST, .memoryTypeBits = host_types};
     VkResult res = vmaCreateBuffer(c->vma, &bi, &ai, &r->mbuf, &r->malloc_, NULL);
+#ifdef XC2_PS5
+    if (res != VK_SUCCESS && !host) {   // device-local memory refused: host memory, as the budget would have chosen
+        for (uint32_t t = 0; t < c->mem_props.memoryTypeCount; t++)
+            if (!(c->mem_props.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) host_types |= 1u << t;
+        if (host_types) {
+            host = 1;
+            ai = (VmaAllocationCreateInfo){.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST, .memoryTypeBits = host_types};
+            res = vmaCreateBuffer(c->vma, &bi, &ai, &r->mbuf, &r->malloc_, NULL);
+        }
+    }
+    if (budget_host && !host && plat_inc64(&m_budget_over) <= 4)
+        rt_log("mem: pool %#llx+%#llx gets its %.1f MiB mirror device-local past the driver's budget (%.0f of %.0f MiB "
+               "in use): the console's heaps are one memory", (unsigned long long)r->lo, (unsigned long long)r->size,
+               n / 1048576.0, used / 1048576.0, budget / 1048576.0);
+#endif
     if (res != VK_SUCCESS) {
         r->mbuf = VK_NULL_HANDLE, r->malloc_ = NULL;
         char why[96];
@@ -3060,12 +3088,17 @@ static void vram_log(uint64_t frame) {
     VkTexCensus t;
     vk_texture_census(&t);
     const double M = 1048576.0;
-    rt_log("mem: vram frame %llu: vma %llu blocks %.0f MiB, %llu allocations %.0f MiB; textures live %llu (own memory %llu, "
-           "%.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB; releases pending %d",
-           (unsigned long long)frame, (unsigned long long)blocks, block_bytes / M, (unsigned long long)allocs,
-           alloc_bytes / M, (unsigned long long)t.live, (unsigned long long)t.own_live, t.bytes_live / M,
-           (unsigned long long)t.released, (unsigned long long)t.own_released, t.bytes_released / M, (long long)m_live_n,
-           m_live_bytes / M, dead_pending());
+    uint64_t used = 0, budget = 0;
+    int exact = 0;
+    vk_mem_vram(&used, &budget, &exact);   // the driver's own count where it has VK_EXT_memory_budget
+    rt_log("mem: vram frame %llu: %s %.0f of %.0f MiB; vma %llu blocks %.0f MiB, %llu allocations %.0f MiB; textures live "
+           "%llu (own memory %llu, %.0f MiB), released %llu (own memory %llu, %.0f MiB); mirrors %lld %.0f MiB, in host "
+           "memory %lld %.0f MiB; releases pending %d",
+           (unsigned long long)frame, exact ? "driver" : "vma", used / M, budget / M, (unsigned long long)blocks,
+           block_bytes / M, (unsigned long long)allocs, alloc_bytes / M, (unsigned long long)t.live,
+           (unsigned long long)t.own_live, t.bytes_live / M, (unsigned long long)t.released,
+           (unsigned long long)t.own_released, t.bytes_released / M, (long long)m_live_n, m_live_bytes / M,
+           (long long)m_host_n, m_host_bytes / M, dead_pending());
 }
 
 // Device class: INTEGRATED -> uma; a discrete GPU with a DEVICE_LOCAL heap of 1 GiB or more beside a
